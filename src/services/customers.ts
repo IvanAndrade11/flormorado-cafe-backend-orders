@@ -193,12 +193,17 @@ export interface AccountCustomer {
   id: number;
   phone: string;
   email: string;
+  // Las trae el último pedido (o quedan vacías si todavía no ha comprado):
+  // se exponen para precargar el checkout, nunca para probar identidad.
+  name: string;
+  surname: string;
+  city: string;
   email_verified_at: string | null;
   session_version: number;
 }
 
 const ACCOUNT_CUSTOMER_COLUMNS =
-  "id, phone, email, email_verified_at, session_version";
+  "id, phone, email, name, surname, city, email_verified_at, session_version";
 
 /**
  * Encuentra al cliente por celular o crea una ficha nueva si nunca ha
@@ -235,6 +240,9 @@ export const findOrCreateCustomerByPhone = async (
     id: inserted.meta.last_row_id,
     phone,
     email,
+    name: "",
+    surname: "",
+    city: "",
     email_verified_at: null,
     session_version: 0,
   };

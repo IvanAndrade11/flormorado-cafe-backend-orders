@@ -183,7 +183,15 @@ account.get("/me", customerAuth, async (c) => {
 
   return c.json({
     token,
-    cliente: { correo: customer.email, celular: customer.phone },
+    cliente: {
+      correo: customer.email,
+      celular: customer.phone,
+      // Vacíos si todavía no ha comprado: los trae el último pedido. Solo
+      // sirven para precargar el checkout, nunca como prueba de identidad.
+      nombre: customer.name,
+      apellido: customer.surname,
+      ciudad: customer.city,
+    },
   });
 });
 
