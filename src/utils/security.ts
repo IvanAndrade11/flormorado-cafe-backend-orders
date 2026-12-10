@@ -25,7 +25,7 @@ export const safeEqual = async (a: string, b: string): Promise<boolean> => {
   return diff === 0;
 };
 
-const toHex = (bytes: Uint8Array) =>
+export const toHex = (bytes: Uint8Array) =>
   [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 
 /**

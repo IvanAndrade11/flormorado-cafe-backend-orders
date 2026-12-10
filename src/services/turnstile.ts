@@ -32,7 +32,7 @@ export interface VerifyArgs {
    */
   idempotencyKey: string;
   /** Debe coincidir con el `action` del widget: un token del checkout no sirve en contacto. */
-  action: "checkout" | "contact";
+  action: "checkout" | "contact" | "account";
 }
 
 /**

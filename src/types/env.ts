@@ -27,6 +27,9 @@ export interface Env {
   // exista, el backend no exige el token: así se puede desplegar antes que el
   // frontend, que se publica a mano, sin rechazar los pedidos de la tienda.
   TURNSTILE_SECRET_KEY?: string;
+  // Firma el token de sesión de cuentas de cliente (FMC-0048), separado de
+  // ADMIN_PASSWORD: invalidar uno no afecta al otro.
+  CUSTOMER_SESSION_SECRET: string;
   // Limitadores de `wrangler.toml` (`[[ratelimits]]`). Son opcionales en el
   // tipo porque en pruebas y en `wrangler dev` sin configurar no existen, y el
   // servicio debe seguir funcionando sin ellos.
@@ -34,4 +37,6 @@ export interface Env {
   ORDER_EMAIL_LIMITER?: RateLimit;
   CONTACT_IP_LIMITER?: RateLimit;
   ADMIN_IP_LIMITER?: RateLimit;
+  ACCOUNT_IP_LIMITER?: RateLimit;
+  ACCOUNT_EMAIL_LIMITER?: RateLimit;
 }
