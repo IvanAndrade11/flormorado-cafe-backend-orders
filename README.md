@@ -177,7 +177,8 @@ Los **secretos** viven en el almacén de Cloudflare y se cargan con `npx wrangle
 | `BREB_HOLDER`              | Variable | Titular que el cliente verá al confirmar la transferencia |
 | `ADMIN_PASSWORD`           | Secreto  | Clave del panel de pedidos — fase 4                     |
 | `TURNSTILE_SECRET_KEY`     | Secreto  | Secreto del widget de Turnstile — fase 8. Opcional: sin él no se exige el token |
-| `ORDER_IP_LIMITER`, `ORDER_EMAIL_LIMITER`, `CONTACT_IP_LIMITER`, `ADMIN_IP_LIMITER` | Binding | Limitadores de tasa de `wrangler.toml` (`[[ratelimits]]`) — fase 8 |
+| `CUSTOMER_SESSION_SECRET`  | Secreto  | Firma el token de sesión de cuentas de cliente (`FMC-0048`) |
+| `ORDER_IP_LIMITER`, `ORDER_EMAIL_LIMITER`, `CONTACT_IP_LIMITER`, `ADMIN_IP_LIMITER`, `ACCOUNT_IP_LIMITER`, `ACCOUNT_EMAIL_LIMITER` | Binding | Limitadores de tasa de `wrangler.toml` (`[[ratelimits]]`) — fase 8 y `FMC-0048` |
 
 ---
 
@@ -218,8 +219,13 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `PATCH` | `/admin/customers/:id/suppress` | Atiende una solicitud de supresión: anonimiza la ficha y borra los mensajes de contacto. Los pedidos se conservan (soporte contable) |
 | `GET`  | `/admin/contact-messages` | Lista los mensajes del formulario de contacto |
 | `PATCH` | `/admin/contact-messages/:id/status` | Marca un mensaje como `atendido` o `nuevo` |
+| `POST` | `/account/register` | Busca o crea la cuenta por celular y manda un código de 6 dígitos al correo dado |
+| `POST` | `/account/login` | Manda un código de 6 dígitos a una cuenta ya verificada por ese correo |
+| `POST` | `/account/verify` | Verifica el código y devuelve el token de sesión (`Bearer`, 14 días) |
+| `GET`  | `/account/me` | Perfil de la cuenta. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `GET`  | `/account/orders` | Historial de pedidos de la cuenta, invitado incluido (por celular). Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 
-`POST /orders` y `POST /contact` aceptan el encabezado opcional `X-Turnstile-Token` con el token del widget de Turnstile; se exige solo cuando existe `TURNSTILE_SECRET_KEY`. Ver [Seguridad](#-seguridad).
+`POST /orders`, `POST /contact`, `POST /account/register` y `POST /account/login` aceptan el encabezado opcional `X-Turnstile-Token` con el token del widget de Turnstile; se exige solo cuando existe `TURNSTILE_SECRET_KEY`. Ver [Seguridad](#-seguridad).
 
 Respuestas de `POST /orders`:
 
@@ -251,6 +257,19 @@ Respuestas de `/admin/*`:
 | `429`  | Más de 30 peticiones por minuto desde la misma IP, antes de verificar la clave |
 | `404`  | El pedido, cliente o mensaje no existe |
 | `409`  | `PATCH .../orders/:id/status` con una transición que no aplica al estado o método de pago actuales; la respuesta incluye `permitidos` con los estados válidos |
+
+Respuestas de `/account/*`:
+
+| Código | Cuándo |
+| ------ | ------ |
+| `400`  | Datos inválidos, con el detalle por campo |
+| `401`  | `/account/me` o `/account/orders` sin `Authorization: Bearer <token>` válido, o el código no coincidió (`codigo_incorrecto`) |
+| `403`  | Turnstile rechazó el token (o no llegó y es obligatorio) |
+| `404`  | `/account/login` con un correo sin cuenta verificada, o la cuenta ya no existe |
+| `409`  | `/account/register` con un correo que ya es la identidad verificada de otra cuenta (`correo_en_uso`) |
+| `410`  | El código ya no existe o venció (`codigo_no_encontrado` / `codigo_vencido`) |
+| `429`  | Demasiadas peticiones desde la misma IP o para el mismo correo, o demasiados intentos fallidos del código (`intentos_agotados`) |
+| `502`  | No se pudo enviar el código por correo |
 
 ---
 
