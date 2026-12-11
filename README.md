@@ -224,6 +224,7 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `POST` | `/account/verify` | Verifica el código y devuelve el token de sesión (`Bearer`, 14 días) |
 | `GET`  | `/account/me` | Perfil de la cuenta. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 | `GET`  | `/account/orders` | Historial de pedidos de la cuenta, invitado incluido (por celular). Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `GET`  | `/account/orders/:id` | Detalle de un pedido de la cuenta: productos, desglose del total y dirección de entrega. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 
 `POST /orders`, `POST /contact`, `POST /account/register` y `POST /account/login` aceptan el encabezado opcional `X-Turnstile-Token` con el token del widget de Turnstile; se exige solo cuando existe `TURNSTILE_SECRET_KEY`. Ver [Seguridad](#-seguridad).
 
@@ -263,9 +264,9 @@ Respuestas de `/account/*`:
 | Código | Cuándo |
 | ------ | ------ |
 | `400`  | Datos inválidos, con el detalle por campo |
-| `401`  | `/account/me` o `/account/orders` sin `Authorization: Bearer <token>` válido, o el código no coincidió (`codigo_incorrecto`) |
+| `401`  | `/account/me`, `/account/orders` o `/account/orders/:id` sin `Authorization: Bearer <token>` válido, o el código no coincidió (`codigo_incorrecto`) |
 | `403`  | Turnstile rechazó el token (o no llegó y es obligatorio) |
-| `404`  | `/account/login` con un correo sin cuenta verificada, o la cuenta ya no existe |
+| `404`  | `/account/login` con un correo sin cuenta verificada, la cuenta ya no existe, o `/account/orders/:id` con un pedido que no existe o no es de esa cuenta (`pedido_no_encontrado`) |
 | `409`  | `/account/register` con un correo que ya es la identidad verificada de otra cuenta (`correo_en_uso`) |
 | `410`  | El código ya no existe o venció (`codigo_no_encontrado` / `codigo_vencido`) |
 | `429`  | Demasiadas peticiones desde la misma IP o para el mismo correo, o demasiados intentos fallidos del código (`intentos_agotados`) |
