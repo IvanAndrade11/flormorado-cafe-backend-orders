@@ -332,3 +332,58 @@ export const listCustomerOrders = async (
 
   return rows.results;
 };
+
+export interface AccountOrderItem {
+  product_id: string;
+  name: string;
+  brand: string | null;
+  grinding: string | null;
+  size: string | null;
+  unit_price: number;
+  quantity: number;
+}
+
+export interface AccountOrderDetail {
+  id: string;
+  created_at: string;
+  status: string;
+  payment_method: string;
+  subtotal: number;
+  shipping: number;
+  total: number;
+  city: string;
+  neighborhood: string;
+  address: string;
+  additional_info: string | null;
+  items: AccountOrderItem[];
+}
+
+/**
+ * `id = ?1 AND customer_id = ?2` en la misma consulta: un cliente no puede ver
+ * el pedido de otro ni probando ids ajenos, y sin una segunda consulta para
+ * comprobar el dueño.
+ */
+export const getCustomerOrderDetail = async (
+  env: Env,
+  customerId: number,
+  orderId: string,
+): Promise<AccountOrderDetail | null> => {
+  const order = await env.DB.prepare(
+    `SELECT id, created_at, status, payment_method, subtotal, shipping, total,
+            city, neighborhood, address, additional_info
+     FROM orders WHERE id = ?1 AND customer_id = ?2`,
+  )
+    .bind(orderId, customerId)
+    .first<Omit<AccountOrderDetail, "items">>();
+
+  if (!order) return null;
+
+  const items = await env.DB.prepare(
+    `SELECT product_id, name, brand, grinding, size, unit_price, quantity
+     FROM order_items WHERE order_id = ?1 ORDER BY id`,
+  )
+    .bind(orderId)
+    .all<AccountOrderItem>();
+
+  return { ...order, items: items.results };
+};

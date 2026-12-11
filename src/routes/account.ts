@@ -17,6 +17,7 @@ import {
   findOrCreateCustomerByPhone,
   findVerifiedCustomerByEmail,
   getAccountCustomerById,
+  getCustomerOrderDetail,
   listCustomerOrders,
   markEmailVerified,
 } from "@/services/customers";
@@ -207,4 +208,22 @@ account.get("/orders", customerAuth, async (c) => {
   ]);
 
   return c.json({ token, pedidos });
+});
+
+// El detalle (productos, dirección, desglose) es más pesado que la fila de la
+// lista, así que vive en su propia ruta y no en `/orders`.
+account.get("/orders/:id", customerAuth, async (c) => {
+  const session = c.get("customerSession");
+  const customer = await getAccountCustomerById(c.env, session.customerId);
+  if (!customer) return c.json({ error: "cuenta_no_encontrada" }, 404);
+
+  const now = new Date();
+  const [token, pedido] = await Promise.all([
+    signSessionToken(c.env, customer.id, customer.session_version, now),
+    getCustomerOrderDetail(c.env, customer.id, c.req.param("id")),
+  ]);
+
+  if (!pedido) return c.json({ error: "pedido_no_encontrado" }, 404);
+
+  return c.json({ token, pedido });
 });
