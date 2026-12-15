@@ -186,3 +186,204 @@ export const optOutCustomer = async (
 
   return result.meta.changes > 0;
 };
+
+// --- Cuentas de cliente (FMC-0048) -----------------------------------------
+
+export interface AccountCustomer {
+  id: number;
+  phone: string;
+  email: string;
+  // Las trae el último pedido (o quedan vacías si todavía no ha comprado):
+  // se exponen para precargar el checkout, nunca para probar identidad.
+  name: string;
+  surname: string;
+  city: string;
+  email_verified_at: string | null;
+  session_version: number;
+}
+
+const ACCOUNT_CUSTOMER_COLUMNS =
+  "id, phone, email, name, surname, city, email_verified_at, session_version";
+
+/**
+ * Encuentra al cliente por celular o crea una ficha nueva si nunca ha
+ * comprado. Los datos que solo trae un pedido (nombre, documento, ciudad)
+ * quedan vacíos hasta entonces -- el mismo upsert de `persistOrder` los
+ * sobrescribe sin condición, así que una ficha creada aquí se completa sola
+ * en cuanto la persona compra por primera vez.
+ */
+export const findOrCreateCustomerByPhone = async (
+  env: Env,
+  phone: string,
+  email: string,
+  now: Date,
+): Promise<AccountCustomer> => {
+  const existing = await env.DB.prepare(
+    `SELECT ${ACCOUNT_CUSTOMER_COLUMNS} FROM customers WHERE phone = ?1`,
+  )
+    .bind(phone)
+    .first<AccountCustomer>();
+
+  if (existing) return existing;
+
+  const timestamp = now.toISOString();
+  const inserted = await env.DB.prepare(
+    `INSERT INTO customers (
+       phone, name, surname, email, document_type, document_number, city,
+       whatsapp_marketing, marketing_updated_at, created_at, updated_at
+     ) VALUES (?1,'','',?2,'','','',0,?3,?3,?3)`,
+  )
+    .bind(phone, email, timestamp)
+    .run();
+
+  return {
+    id: inserted.meta.last_row_id,
+    phone,
+    email,
+    name: "",
+    surname: "",
+    city: "",
+    email_verified_at: null,
+    session_version: 0,
+  };
+};
+
+export const getAccountCustomerById = async (
+  env: Env,
+  id: number,
+): Promise<AccountCustomer | null> => {
+  const row = await env.DB.prepare(
+    `SELECT ${ACCOUNT_CUSTOMER_COLUMNS} FROM customers WHERE id = ?1`,
+  )
+    .bind(id)
+    .first<AccountCustomer>();
+
+  return row ?? null;
+};
+
+/** A lo sumo una fila: el índice único parcial de la 0011 lo garantiza. */
+export const findVerifiedCustomerByEmail = async (
+  env: Env,
+  email: string,
+): Promise<AccountCustomer | null> => {
+  const row = await env.DB.prepare(
+    `SELECT ${ACCOUNT_CUSTOMER_COLUMNS} FROM customers
+     WHERE email = ?1 AND email_verified_at IS NOT NULL`,
+  )
+    .bind(email)
+    .first<AccountCustomer>();
+
+  return row ?? null;
+};
+
+/** True si ese correo ya es la identidad verificada de OTRA cuenta. */
+export const emailVerifiedByAnotherCustomer = async (
+  env: Env,
+  email: string,
+  excludingCustomerId: number,
+): Promise<boolean> => {
+  const row = await env.DB.prepare(
+    `SELECT id FROM customers
+     WHERE email = ?1 AND email_verified_at IS NOT NULL AND id != ?2`,
+  )
+    .bind(email, excludingCustomerId)
+    .first();
+
+  return row !== null;
+};
+
+/**
+ * Confirma el correo de la cuenta. Sobrescribe `customers.email` a propósito
+ * -- la misma regla que ya sigue cada pedido ("el dato más reciente manda"),
+ * aplicada aquí a la identidad de la cuenta en vez de al contacto de un pedido.
+ */
+export const markEmailVerified = async (
+  env: Env,
+  customerId: number,
+  email: string,
+  now: Date,
+) =>
+  env.DB.prepare(
+    `UPDATE customers SET email = ?2, email_verified_at = ?3, updated_at = ?3
+     WHERE id = ?1`,
+  )
+    .bind(customerId, email, now.toISOString())
+    .run();
+
+export interface AccountOrderRow {
+  id: string;
+  created_at: string;
+  status: string;
+  payment_method: string;
+  total: number;
+}
+
+/** Historial para la cuenta -- deliberadamente menos campos que el del panel admin, que no debe exponerse al cliente. */
+export const listCustomerOrders = async (
+  env: Env,
+  customerId: number,
+): Promise<AccountOrderRow[]> => {
+  const rows = await env.DB.prepare(
+    `SELECT id, created_at, status, payment_method, total
+     FROM orders WHERE customer_id = ?1 ORDER BY created_at DESC`,
+  )
+    .bind(customerId)
+    .all<AccountOrderRow>();
+
+  return rows.results;
+};
+
+export interface AccountOrderItem {
+  product_id: string;
+  name: string;
+  brand: string | null;
+  grinding: string | null;
+  size: string | null;
+  unit_price: number;
+  quantity: number;
+}
+
+export interface AccountOrderDetail {
+  id: string;
+  created_at: string;
+  status: string;
+  payment_method: string;
+  subtotal: number;
+  shipping: number;
+  total: number;
+  city: string;
+  neighborhood: string;
+  address: string;
+  additional_info: string | null;
+  items: AccountOrderItem[];
+}
+
+/**
+ * `id = ?1 AND customer_id = ?2` en la misma consulta: un cliente no puede ver
+ * el pedido de otro ni probando ids ajenos, y sin una segunda consulta para
+ * comprobar el dueño.
+ */
+export const getCustomerOrderDetail = async (
+  env: Env,
+  customerId: number,
+  orderId: string,
+): Promise<AccountOrderDetail | null> => {
+  const order = await env.DB.prepare(
+    `SELECT id, created_at, status, payment_method, subtotal, shipping, total,
+            city, neighborhood, address, additional_info
+     FROM orders WHERE id = ?1 AND customer_id = ?2`,
+  )
+    .bind(orderId, customerId)
+    .first<Omit<AccountOrderDetail, "items">>();
+
+  if (!order) return null;
+
+  const items = await env.DB.prepare(
+    `SELECT product_id, name, brand, grinding, size, unit_price, quantity
+     FROM order_items WHERE order_id = ?1 ORDER BY id`,
+  )
+    .bind(orderId)
+    .all<AccountOrderItem>();
+
+  return { ...order, items: items.results };
+};

@@ -6,6 +6,7 @@ import { secureHeaders } from "hono/secure-headers";
 import { adminAuth } from "@/middleware/adminAuth";
 import { rateLimitByIp } from "@/middleware/rateLimit";
 import {
+  account,
   adminContactMessages,
   adminCustomers,
   adminOrders,
@@ -53,6 +54,19 @@ const adminCors = cors({
   maxAge: 86400,
 });
 
+// Cuentas de cliente (FMC-0048): a diferencia de storeCors necesita GET
+// (perfil, historial) además de POST, y el header Authorization para el
+// token de sesión.
+const accountCors = cors({
+  origin: (origin, c) => {
+    const allowed = parseAllowedOrigins(c.env as Env);
+    return allowed.includes(origin) ? origin : null;
+  },
+  allowMethods: ["GET", "POST", "OPTIONS"],
+  allowHeaders: ["Content-Type", "Authorization", "X-Turnstile-Token"],
+  maxAge: 86400,
+});
+
 // Todo es JSON para una API: estos encabezados solo cierran vías que un
 // navegador podría abrir si algún día una respuesta se interpretara como HTML.
 app.use("*", secureHeaders());
@@ -89,12 +103,20 @@ app.use(
 );
 app.use("/admin/*", adminAuth);
 
+app.use("/account/*", accountCors);
+app.use(
+  "/account/*",
+  rateLimitByIp((env) => env.ACCOUNT_IP_LIMITER, "account"),
+);
+app.use("/account/*", smallJsonBody);
+
 app.route("/health", health);
 app.route("/orders", orders);
 app.route("/contact", contact);
 app.route("/admin/orders", adminOrders);
 app.route("/admin/customers", adminCustomers);
 app.route("/admin/contact-messages", adminContactMessages);
+app.route("/account", account);
 
 // Sin esto, un error no controlado devuelve el texto por defecto de Hono. Se
 // registra solo el mensaje —nunca el cuerpo de la petición, que trae datos

@@ -75,3 +75,21 @@ namespace_id = "1004"
   [ratelimits.simple]
   limit = 30
   period = 60
+
+# Cuentas de cliente por IP (FMC-0048): registro, login, verificación y
+# lectura del perfil/historial.
+[[ratelimits]]
+name = "ACCOUNT_IP_LIMITER"
+namespace_id = "1005"
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+# Códigos de verificación por correo: evita usarlo para bombardear de correos
+# una dirección que no es la de quien lo pide.
+[[ratelimits]]
+name = "ACCOUNT_EMAIL_LIMITER"
+namespace_id = "1006"
+  [ratelimits.simple]
+  limit = 3
+  period = 60
