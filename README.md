@@ -135,6 +135,7 @@ El endpoint queda expuesto en internet, así que esta capa evita que alguien lo 
 | Ráfagas desde una misma IP | **Límite de tasa** por IP: 10 pedidos, 5 mensajes de contacto y 30 llamadas al panel por minuto |
 | Usar el checkout para llenar de correos el buzón de un tercero | Límite de 3 pedidos por minuto **por correo del cliente**, además del de IP |
 | Abrir la cuenta de otra persona sabiendo su celular o su documento | La cuenta solo se abre con un código enviado a su correo; el celular y el documento no dan acceso a nada (`FMC-0053`) |
+| Adivinar un código de 6 dígitos con peticiones simultáneas | Cada intento se gasta en una sola instrucción antes de comparar: 5 intentos por código, lleguen como lleguen (`FMC-0055`) |
 | Averiguar si un correo es cliente | `/account/login` y `/account/email` responden igual tenga o no cuenta ese correo; `correo_en_uso` solo lo ve quien ya recibió el código |
 | Una sesión robada | El negocio la cierra con «Cerrar sesiones» en el panel, y cambiar el correo cierra las demás sesiones |
 | Adivinar la clave del panel a fuerza bruta | Límite por IP antes de verificar la clave, y comparación en tiempo constante que tampoco filtra el largo |
@@ -143,7 +144,9 @@ El endpoint queda expuesto en internet, así que esta capa evita que alguien lo 
 | Respuestas interpretadas por el navegador | Encabezados de `secureHeaders` de Hono (`nosniff`, `Referrer-Policy`, …) y errores en JSON sin detalles internos |
 | Fallos de notificación que nadie ve | Aviso al negocio por correo (ver abajo) y marca en el panel |
 
-**Turnstile es opcional por configuración.** Sin `TURNSTILE_SECRET_KEY` no se exige el token, y así el backend puede publicarse antes que el frontend (que se despliega a mano) sin rechazar los pedidos de la tienda que todavía no lo manda. Con el secreto puesto: token ausente, vencido o reutilizado responde `403`; si Cloudflare no responde o el secreto está mal configurado, se deja pasar y se registra el error (perder una venta es peor que un rato sin verificar). Un token vale una sola vez, pero el frontend reintenta con el mismo cuando falla la red, así que la verificación se hace con la llave de idempotencia del pedido: Cloudflare devuelve el resultado original en vez de "token ya usado".
+**Turnstile es opcional por configuración.** Sin `TURNSTILE_SECRET_KEY` no se exige el token, y así el backend puede publicarse antes que el frontend (que se despliega a mano) sin rechazar los pedidos de la tienda que todavía no lo manda. Con el secreto puesto: token ausente, vencido o reutilizado responde `403` y queda en el log como `turnstile_rechazado`; si Cloudflare no responde (5xx o red) o el secreto está mal configurado, se deja pasar y se registra el error (perder una venta es peor que un rato sin verificar). Un token vale una sola vez, pero el frontend reintenta con el mismo cuando falla la red, así que la verificación se hace con la llave de idempotencia del pedido: Cloudflare devuelve el resultado original en vez de "token ya usado".
+
+**Cloudflare exige que esa llave sea un UUID** y `verifyTurnstile` la convierte él mismo (`FMC-0055`). Las rutas de cuenta mandaban un texto que no lo era, Cloudflare respondía `400` y el código lo tomaba por una caída: de `FMC-0048` a `FMC-0055` el ingreso y el cambio de correo aceptaron cualquier token. Ahora la decisión sale del cuerpo de la respuesta y no del código HTTP.
 
 **Los límites de tasa son una capa contra el abuso, no contabilidad exacta.** Cloudflare los cuenta por ubicación y de forma eventualmente consistente, y el código falla abierto si el binding falta o no responde. Las cifras son generosas porque muchos clientes comparten IP (datos móviles, oficinas). Van definidas en `wrangler.toml`; `period` solo admite 10 o 60 segundos.
 
@@ -231,7 +234,7 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `PATCH` | `/admin/customers/:id/opt-out` | Da de baja las novedades de un cliente (Ley 1581) |
 | `PATCH` | `/admin/customers/:id/suppress` | Atiende una solicitud de supresión: anonimiza la ficha y las cuentas que hicieron sus pedidos, y borra los mensajes de contacto de todos sus correos. Devuelve `mensajesBorrados` y `cuentasCerradas`. Los pedidos se conservan (soporte contable) |
 | `PATCH` | `/admin/accounts/:id/close-sessions` | Cierra todas las sesiones de una cuenta y descarta sus códigos pendientes. La cuenta, la ficha y los pedidos no cambian |
-| `GET`  | `/admin/contact-messages` | Lista los mensajes del formulario de contacto |
+| `GET`  | `/admin/contact-messages` | Lista los mensajes del formulario de contacto, los más recientes primero (`limit`, `offset`; devuelve `total`, `FMC-0055`) |
 | `PATCH` | `/admin/contact-messages/:id/status` | Marca un mensaje como `atendido` o `nuevo` |
 | `POST` | `/account/login` | Manda un código de 6 dígitos al correo dado, tenga o no cuenta. Responde lo mismo en los dos casos |
 | `POST` | `/account/register` | Alias de `/account/login`, para la tienda anterior a `FMC-0053`; el `phone` que manda se ignora |
@@ -273,7 +276,7 @@ Respuestas de `/admin/*`:
 | `401`  | Falta el header `Authorization: Bearer <clave>` o la clave no coincide con `ADMIN_PASSWORD` |
 | `429`  | Más de 30 peticiones por minuto desde la misma IP, antes de verificar la clave |
 | `404`  | El pedido, cliente o mensaje no existe |
-| `409`  | `PATCH .../orders/:id/status` con una transición que no aplica al estado o método de pago actuales; la respuesta incluye `permitidos` con los estados válidos |
+| `409`  | `PATCH .../orders/:id/status` con una transición que no aplica al estado o método de pago actuales; la respuesta incluye `permitidos` con los estados válidos. Si otro cambio de estado llegó en medio, `permitidos` viene vacío y hay que recargar el pedido (`FMC-0055`) |
 
 Respuestas de `/account/*`:
 

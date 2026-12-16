@@ -29,25 +29,33 @@ interface ItemRow {
   quantity: number;
 }
 
+// D1 admite 100 parámetros por consulta y aquí va uno por pedido: sin tope,
+// 100 pedidos sin reportar trababan el resumen para siempre (FMC-0055). Lo que
+// pase de un lote sale en otro correo de la misma hora, hasta MAX_BATCHES.
+const BATCH_SIZE = 50;
+const MAX_BATCHES = 4;
+
 export type DigestOutcome =
   | { sent: false; reason: "sin_pedidos" }
   | { sent: false; reason: "fallo_envio"; error: string }
   | { sent: true; orders: number };
 
 /**
- * Manda un solo correo con los pedidos que el negocio todavía no ha visto y los
- * marca como reportados. Si no hay pedidos nuevos no envía nada: en un día sin
- * ventas la bandeja queda tranquila.
+ * Manda un correo con los pedidos que el negocio todavía no ha visto, hasta
+ * BATCH_SIZE, y los marca como reportados.
  */
-export const sendPendingDigest = async (env: Env): Promise<DigestOutcome> => {
+const sendDigestBatch = async (env: Env): Promise<DigestOutcome> => {
   const { results: orders } = await env.DB.prepare(
     `SELECT id, created_at, customer_name, customer_surname, phone, city,
             neighborhood, address, additional_info, payment_method,
             total, prices_verified
        FROM orders
       WHERE digest_sent = 0
-      ORDER BY created_at ASC`,
-  ).all<OrderRow>();
+      ORDER BY created_at ASC
+      LIMIT ?1`,
+  )
+    .bind(BATCH_SIZE)
+    .all<OrderRow>();
 
   if (orders.length === 0) return { sent: false, reason: "sin_pedidos" };
 
@@ -102,4 +110,27 @@ export const sendPendingDigest = async (env: Env): Promise<DigestOutcome> => {
     .run();
 
   return { sent: true, orders: payload.length };
+};
+
+/**
+ * Manda los pedidos que el negocio todavía no ha visto, en lotes. Si no hay
+ * pedidos nuevos no envía nada: en un día sin ventas la bandeja queda
+ * tranquila.
+ */
+export const sendPendingDigest = async (env: Env): Promise<DigestOutcome> => {
+  let sent = 0;
+
+  for (let batch = 0; batch < MAX_BATCHES; batch++) {
+    const outcome = await sendDigestBatch(env);
+    if (!outcome.sent) {
+      return sent > 0 && outcome.reason === "sin_pedidos"
+        ? { sent: true, orders: sent }
+        : outcome;
+    }
+
+    sent += outcome.orders;
+    if (outcome.orders < BATCH_SIZE) break;
+  }
+
+  return { sent: true, orders: sent };
 };

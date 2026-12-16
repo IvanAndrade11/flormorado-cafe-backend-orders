@@ -94,7 +94,7 @@ export const verifyLoginCode = async (
 ): Promise<{ email: string } | VerifyCodeFailure> => {
   const filter = targetFilter(target);
   const pending = await env.DB.prepare(
-    `SELECT id, email, code_hash, attempt_count, expires_at
+    `SELECT id, email, code_hash, expires_at
      FROM account_login_codes
      WHERE ${filter.sql} AND consumed_at IS NULL
      ORDER BY created_at DESC LIMIT 1`,
@@ -104,7 +104,6 @@ export const verifyLoginCode = async (
       id: number;
       email: string;
       code_hash: string;
-      attempt_count: number;
       expires_at: string;
     }>();
 
@@ -112,25 +111,31 @@ export const verifyLoginCode = async (
   if (new Date(pending.expires_at).getTime() < now.getTime()) {
     return { code: "codigo_vencido" };
   }
-  if (pending.attempt_count >= MAX_ATTEMPTS) {
-    return { code: "intentos_agotados" };
-  }
+
+  // El intento se gasta antes de comparar y en una sola instrucción (FMC-0055):
+  // leer, comparar y sumar por separado dejaba que muchas peticiones simultáneas
+  // probaran más de MAX_ATTEMPTS códigos.
+  const spent = await env.DB.prepare(
+    `UPDATE account_login_codes SET attempt_count = attempt_count + 1
+     WHERE id = ?1 AND attempt_count < ?2`,
+  )
+    .bind(pending.id, MAX_ATTEMPTS)
+    .run();
+  if (spent.meta.changes === 0) return { code: "intentos_agotados" };
 
   const submittedHash = await sha256Hex(submitted);
   if (submittedHash !== pending.code_hash) {
-    await env.DB.prepare(
-      "UPDATE account_login_codes SET attempt_count = attempt_count + 1 WHERE id = ?1",
-    )
-      .bind(pending.id)
-      .run();
     return { code: "codigo_incorrecto" };
   }
 
-  await env.DB.prepare(
-    "UPDATE account_login_codes SET consumed_at = ?2 WHERE id = ?1",
+  // Dos envíos simultáneos del código correcto: solo uno lo consume.
+  const consumed = await env.DB.prepare(
+    `UPDATE account_login_codes SET consumed_at = ?2
+     WHERE id = ?1 AND consumed_at IS NULL`,
   )
     .bind(pending.id, now.toISOString())
     .run();
+  if (consumed.meta.changes === 0) return { code: "codigo_no_encontrado" };
 
   return { email: pending.email };
 };

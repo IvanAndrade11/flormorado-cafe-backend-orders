@@ -15,7 +15,6 @@ import {
   contactNotificationSubject,
 } from "@/templates/contactNotification";
 import type { Env } from "@/types/env";
-import { uuidFromText } from "@/utils/security";
 
 export const contact = new Hono<{ Bindings: Env }>();
 
@@ -48,9 +47,7 @@ contact.post("/", async (c) => {
   const human = await verifyTurnstile(c.env, {
     token: c.req.header("X-Turnstile-Token"),
     ip: clientIp(c),
-    idempotencyKey: await uuidFromText(
-      `${c.req.header("X-Turnstile-Token") ?? ""}|${request.email}|${request.message}`,
-    ),
+    idempotencyKey: `${c.req.header("X-Turnstile-Token") ?? ""}|${request.email}|${request.message}`,
     action: "contact",
   });
   if (!human.ok) {
