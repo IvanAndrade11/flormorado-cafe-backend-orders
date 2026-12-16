@@ -6,7 +6,7 @@ import type { Env } from "@/types/env";
 // FMC-0030: el único test que cruza los dos repos de verdad. No valida un
 // contrato copiado a mano: llama al `buildOrderPayload` real del frontend
 // para armar el cuerpo exactamente como lo manda el checkout, y lo manda al
-// `app.request()` real de este backend (D1/ConfigCat/Resend mockeados, mismo
+// `app.request()` real de este backend (D1/catálogo/Resend mockeados, mismo
 // patrón que `src/routes/contact.test.ts`). Si cualquiera de los dos lados
 // cambia el contrato de forma incompatible, este test lo nota. Ver
 // `docs/pruebas-cruzadas.md` para por qué vive fuera de `npm test`/CI y cómo
@@ -37,7 +37,7 @@ const fakeDb = (): D1Database => {
 
 const env = {
   DB: fakeDb(),
-  CONFIGCAT_SDK_KEY: "test-sdk-key",
+  CATALOG_URL: "https://flormoradocafe.com/catalogo.json",
   ALLOWED_ORIGINS: "https://flormoradocafe.com",
   RESEND_API_KEY: "re_test",
   ORDERS_EMAIL_FROM: "info@flormoradocafe.com",
@@ -56,26 +56,18 @@ const executionCtx = {
 const catalogFetchResponse = () =>
   new Response(
     JSON.stringify({
-      f: {
-        storeProducts: {
-          v: {
-            s: JSON.stringify({
-              products: [
-                {
-                  id: PRODUCT_ID,
-                  stock: true,
-                  name: "Café de prueba",
-                  brand: "Flormorado",
-                  grinding: "Grano entero",
-                  size: "500g",
-                  price: PRODUCT_PRICE,
-                  shippingPrice: SHIPPING_PRICE,
-                },
-              ],
-            }),
-          },
+      products: [
+        {
+          id: PRODUCT_ID,
+          stock: true,
+          name: "Café de prueba",
+          brand: "Flormorado",
+          grinding: "Grano entero",
+          size: "500g",
+          price: PRODUCT_PRICE,
+          shippingPrice: SHIPPING_PRICE,
         },
-      },
+      ],
     }),
     { status: 200 },
   );
@@ -85,7 +77,7 @@ const stubFetch = () => {
     "fetch",
     vi.fn((input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("cdn-global.configcat.com")) {
+      if (url.includes("/catalogo.json")) {
         return Promise.resolve(catalogFetchResponse());
       }
       // Resend: la respuesta real no importa, el pedido ya quedó guardado.

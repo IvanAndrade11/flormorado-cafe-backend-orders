@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-// Formato colombiano con punto de miles, tal como llega de ConfigCat: "45.000".
+// Formato colombiano con punto de miles, tal como lo publica la tienda: "45.000".
 const COP_PRICE = /^\d{1,3}(\.\d{3})*$/;
 
 // Solo se declaran los campos de los que depende el backend. Los demás
