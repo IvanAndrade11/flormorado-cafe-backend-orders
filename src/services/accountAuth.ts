@@ -4,6 +4,13 @@ import { toHex } from "@/utils/security";
 const CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const SESSION_TTL_DAYS = 14;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Topes diarios de códigos (FMC-0056). Por correo: 3 en 24 horas, o sea 15
+// intentos de adivinar al día. En total: 30 por día UTC, el mismo día con que
+// Resend cuenta su cuota de 100 correos, para dejar el resto a los pedidos.
+export const DAILY_CODES_PER_EMAIL = 3;
+export const DAILY_CODES_TOTAL = 30;
 
 const encoder = new TextEncoder();
 
@@ -19,8 +26,21 @@ const randomCode = (): string =>
     "0",
   );
 
-export interface IssuedCode {
-  code: string;
+export type DailyLimitScope = "correo" | "general";
+
+export interface DailyLimit {
+  scope: DailyLimitScope;
+  /** Desde cuándo se puede pedir otro código. */
+  availableAt: string;
+}
+
+export type ReservedCode =
+  { ok: true; id: number; code: string } | ({ ok: false } & DailyLimit);
+
+/** Cuántos códigos más admite hoy ese correo, con el tope general ya descontado. */
+export interface CodeQuota {
+  remaining: number;
+  limit?: DailyLimit;
 }
 
 /**
@@ -40,45 +60,154 @@ const targetFilter = (target: CodeTarget) =>
         value: target.accountId,
       };
 
+const startOfUtcDay = (now: Date) =>
+  new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+
+const windows = (now: Date) => ({
+  emailSince: new Date(now.getTime() - DAY_MS).toISOString(),
+  totalSince: startOfUtcDay(now).toISOString(),
+});
+
+/** Lo que llevan hoy el correo y el sitio entero, y cuándo se libera cada tope. */
+export const readCodeQuota = async (
+  env: Env,
+  email: string,
+  now: Date,
+): Promise<CodeQuota> => {
+  const { emailSince, totalSince } = windows(now);
+  const row = await env.DB.prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM account_login_codes
+         WHERE email = ?1 AND created_at > ?2) AS por_correo,
+       (SELECT MIN(created_at) FROM account_login_codes
+         WHERE email = ?1 AND created_at > ?2) AS primero,
+       (SELECT COUNT(*) FROM account_login_codes
+         WHERE created_at >= ?3) AS total`,
+  )
+    .bind(email, emailSince, totalSince)
+    .first<{ por_correo: number; primero: string | null; total: number }>();
+
+  const perEmail = row?.por_correo ?? 0;
+  const total = row?.total ?? 0;
+  const remaining = Math.max(
+    Math.min(DAILY_CODES_PER_EMAIL - perEmail, DAILY_CODES_TOTAL - total),
+    0,
+  );
+  if (remaining > 0) return { remaining };
+
+  // Si se agotaron los dos, manda el que se libera más tarde.
+  const emailFreedAt =
+    perEmail >= DAILY_CODES_PER_EMAIL && row?.primero
+      ? new Date(new Date(row.primero).getTime() + DAY_MS).toISOString()
+      : null;
+  const totalFreedAt =
+    total >= DAILY_CODES_TOTAL
+      ? new Date(startOfUtcDay(now).getTime() + DAY_MS).toISOString()
+      : null;
+
+  const limit: DailyLimit =
+    emailFreedAt && (!totalFreedAt || emailFreedAt >= totalFreedAt)
+      ? { scope: "correo", availableAt: emailFreedAt }
+      : { scope: "general", availableAt: totalFreedAt ?? emailFreedAt ?? "" };
+
+  return { remaining: 0, limit };
+};
+
 /**
- * Manda un código nuevo e invalida cualquiera anterior para el mismo destino:
- * así nunca hay dos códigos "vigentes" a la vez, y verificar no tiene que
- * adivinar cuál de varios intentos es el correcto.
+ * Guarda un código nuevo si el correo y el sitio todavía tienen cupo hoy. Los
+ * dos topes se comprueban en la misma instrucción que inserta, así que una
+ * ráfaga de peticiones simultáneas no puede pasarse de ninguno.
+ *
+ * El código anterior sigue vivo hasta `confirmLoginCode`: si este correo no
+ * sale, el cliente conserva el que ya tenía.
  */
-export const issueLoginCode = async (
+export const reserveLoginCode = async (
   env: Env,
   target: CodeTarget,
   email: string,
   now: Date,
-): Promise<IssuedCode> => {
+): Promise<ReservedCode> => {
   const code = randomCode();
   const codeHash = await sha256Hex(code);
   const timestamp = now.toISOString();
   const expiresAt = new Date(now.getTime() + CODE_TTL_MS).toISOString();
-  const filter = targetFilter(target);
   const accountId =
     target.purpose === "cambio_correo" ? target.accountId : null;
+  const { emailSince, totalSince } = windows(now);
 
-  await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE account_login_codes SET consumed_at = ?2
-       WHERE ${filter.sql} AND consumed_at IS NULL`,
-    ).bind(filter.value, timestamp),
-    env.DB.prepare(
-      `INSERT INTO account_login_codes
-         (purpose, account_id, email, code_hash, attempt_count, expires_at, created_at)
-       VALUES (?1,?2,?3,?4,0,?5,?6)`,
-    ).bind(target.purpose, accountId, email, codeHash, expiresAt, timestamp),
-  ]);
+  const inserted = await env.DB.prepare(
+    `INSERT INTO account_login_codes
+       (purpose, account_id, email, code_hash, attempt_count, expires_at, created_at)
+     SELECT ?1,?2,?3,?4,0,?5,?6
+      WHERE (SELECT COUNT(*) FROM account_login_codes
+              WHERE email = ?3 AND created_at > ?7) < ?8
+        AND (SELECT COUNT(*) FROM account_login_codes
+              WHERE created_at >= ?9) < ?10
+     RETURNING id`,
+  )
+    .bind(
+      target.purpose,
+      accountId,
+      email,
+      codeHash,
+      expiresAt,
+      timestamp,
+      emailSince,
+      DAILY_CODES_PER_EMAIL,
+      totalSince,
+      DAILY_CODES_TOTAL,
+    )
+    .first<{ id: number }>();
 
-  return { code };
+  if (inserted) return { ok: true, id: inserted.id, code };
+
+  // Sin `limit`, otro pedido liberó cupo entre las dos consultas: puede reintentar ya.
+  const { limit } = await readCodeQuota(env, email, now);
+  return {
+    ok: false,
+    ...(limit ?? { scope: "general", availableAt: timestamp }),
+  };
+};
+
+/**
+ * El correo salió: el código nuevo pasa a ser el único vigente para ese
+ * destino. Solo invalida los anteriores (`id` menor), así que dos pedidos
+ * simultáneos dejan vivo el más reciente y no se anulan entre sí.
+ */
+export const confirmLoginCode = async (
+  env: Env,
+  target: CodeTarget,
+  id: number,
+  email: string,
+  now: Date,
+): Promise<CodeQuota> => {
+  const filter = targetFilter(target);
+  await env.DB.prepare(
+    `UPDATE account_login_codes SET consumed_at = ?2
+     WHERE ${filter.sql} AND consumed_at IS NULL AND id < ?3`,
+  )
+    .bind(filter.value, now.toISOString(), id)
+    .run();
+
+  return readCodeQuota(env, email, now);
+};
+
+/**
+ * El correo no salió: el código se borra en vez de quedar vivo 10 minutos sin
+ * que nadie lo haya recibido, donde solo serviría para adivinarlo. Tampoco
+ * cuenta para el tope: el cliente no recibió nada.
+ */
+export const discardLoginCode = async (env: Env, id: number) => {
+  await env.DB.prepare("DELETE FROM account_login_codes WHERE id = ?1")
+    .bind(id)
+    .run();
 };
 
 export type VerifyCodeFailure =
   | { code: "codigo_no_encontrado" }
   | { code: "codigo_vencido" }
   | { code: "intentos_agotados" }
-  | { code: "codigo_incorrecto" };
+  | { code: "codigo_incorrecto"; remaining: number };
 
 /**
  * Solo existe un código vigente por destino (`issueLoginCode` invalida el
@@ -117,15 +246,19 @@ export const verifyLoginCode = async (
   // probaran más de MAX_ATTEMPTS códigos.
   const spent = await env.DB.prepare(
     `UPDATE account_login_codes SET attempt_count = attempt_count + 1
-     WHERE id = ?1 AND attempt_count < ?2`,
+     WHERE id = ?1 AND attempt_count < ?2
+     RETURNING attempt_count`,
   )
     .bind(pending.id, MAX_ATTEMPTS)
-    .run();
-  if (spent.meta.changes === 0) return { code: "intentos_agotados" };
+    .first<{ attempt_count: number }>();
+  if (!spent) return { code: "intentos_agotados" };
 
   const submittedHash = await sha256Hex(submitted);
   if (submittedHash !== pending.code_hash) {
-    return { code: "codigo_incorrecto" };
+    return {
+      code: "codigo_incorrecto",
+      remaining: MAX_ATTEMPTS - spent.attempt_count,
+    };
   }
 
   // Dos envíos simultáneos del código correcto: solo uno lo consume.
