@@ -28,6 +28,8 @@ import type { Env } from "@/types/env";
 
 export const orders = new Hono<{ Bindings: Env }>();
 
+const ORDER_ID_ATTEMPTS = 5;
+
 const isUniqueViolation = (error: unknown) =>
   error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
 
@@ -136,7 +138,9 @@ orders.post("/", async (c) => {
     now,
   ).catch(() => null);
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // El número sale de contar los pedidos del día, así que varios pedidos
+  // simultáneos chocan por el mismo; cada reintento cuenta de nuevo (FMC-0055).
+  for (let attempt = 0; attempt < ORDER_ID_ATTEMPTS; attempt++) {
     const orderId = await buildOrderId(c.env.DB, now);
 
     try {

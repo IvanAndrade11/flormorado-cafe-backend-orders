@@ -61,7 +61,7 @@ export const listCustomers = async (
        LEFT JOIN orders ON orders.customer_id = customers.id
        WHERE ${CUSTOMER_FILTERS}
        GROUP BY customers.id
-       ORDER BY customers.updated_at DESC
+       ORDER BY customers.updated_at DESC, customers.id DESC
        LIMIT ?3 OFFSET ?4`,
     )
       .bind(q, marketing, args.limit, args.offset)

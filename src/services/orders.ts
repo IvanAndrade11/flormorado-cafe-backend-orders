@@ -319,7 +319,7 @@ export const listOrders = async (
               email_status
        FROM orders
        WHERE ${ORDER_FILTERS}
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT ?3 OFFSET ?4`,
     )
       .bind(q, status, args.limit, args.offset)
@@ -432,14 +432,23 @@ export const updateOrderStatus = async (
     return { code: "transicion_invalida", permitidos: allowed };
   }
 
+  // Las dos instrucciones exigen que el pedido siga en el estado que se leyó
+  // (FMC-0055): si otro cambio llegó en medio, ninguna aplica y no se pisa.
   const timestamp = now.toISOString();
-  await env.DB.batch([
-    env.DB.prepare("UPDATE orders SET status = ?2 WHERE id = ?1").bind(id, to),
+  const [, updated] = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO order_status_history (order_id, from_status, to_status, changed_at)
-       VALUES (?1,?2,?3,?4)`,
+       SELECT ?1, ?2, ?3, ?4
+        WHERE EXISTS (SELECT 1 FROM orders WHERE id = ?1 AND status = ?2)`,
     ).bind(id, current.status, to, timestamp),
+    env.DB.prepare(
+      "UPDATE orders SET status = ?3 WHERE id = ?1 AND status = ?2",
+    ).bind(id, current.status, to),
   ]);
+
+  if (updated.meta.changes === 0) {
+    return { code: "transicion_invalida", permitidos: [] };
+  }
 
   return { ok: true };
 };

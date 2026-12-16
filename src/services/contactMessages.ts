@@ -78,14 +78,26 @@ export const recordContactMessageEmailStatus = (
     .bind(id, status.slice(0, 200))
     .run();
 
+// Paginado igual que pedidos y fichas (FMC-0055): antes traía la tabla entera
+// en cada apertura del panel, y cada fila leída cuenta en la cuota de D1.
 export const listContactMessages = async (
   env: Env,
-): Promise<ContactMessageRow[]> => {
-  const rows = await env.DB.prepare(
-    "SELECT * FROM contact_messages ORDER BY created_at DESC",
-  ).all<ContactMessageRow>();
+  { limit, offset }: { limit: number; offset: number },
+): Promise<{ messages: ContactMessageRow[]; total: number }> => {
+  const [rows, countRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT * FROM contact_messages
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?1 OFFSET ?2`,
+    )
+      .bind(limit, offset)
+      .all<ContactMessageRow>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM contact_messages").first<{
+      n: number;
+    }>(),
+  ]);
 
-  return rows.results;
+  return { messages: rows.results, total: countRow?.n ?? 0 };
 };
 
 export const updateContactMessageStatus = async (

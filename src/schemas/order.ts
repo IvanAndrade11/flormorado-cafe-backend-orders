@@ -49,18 +49,31 @@ const delivery = z.object({
   additionalInfo: z.string().trim().max(60).optional(),
 });
 
+// Un pasaporte puede llevar letras y los demás documentos no (FMC-0055). Va en
+// mayúscula porque el documento es la llave de la ficha: «ab123» y «AB123» no
+// pueden abrir dos fichas.
 const identity = {
   documentType: z.enum(DOCUMENT_TYPES),
-  documentNumber: z.string().regex(/^[0-9]{5,15}$/, "documento inválido"),
+  documentNumber: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(/^[0-9A-Z]{5,15}$/, "documento inválido"),
 };
 
 // El cliente ya no escribe su llave BRE-B (`FMC-0025`): la transferencia la
 // identifica su banco. Un checkout anterior que aún la envíe no se rechaza,
 // Zod descarta las claves desconocidas.
-const payment = z.object({
-  method: z.enum(PAYMENT_METHODS),
-  ...identity,
-});
+const payment = z
+  .object({
+    method: z.enum(PAYMENT_METHODS),
+    ...identity,
+  })
+  .refine(
+    (value) =>
+      value.documentType === "PA" || /^[0-9]+$/.test(value.documentNumber),
+    { message: "documento inválido", path: ["documentNumber"] },
+  );
 
 // El precio que el navegador mostró. No se usa para cobrar — se compara contra
 // el catálogo para detectar un carrito viejo cuyos precios ya cambiaron.

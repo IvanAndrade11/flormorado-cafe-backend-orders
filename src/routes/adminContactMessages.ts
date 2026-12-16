@@ -9,9 +9,21 @@ import type { Env } from "@/types/env";
 
 export const adminContactMessages = new Hono<{ Bindings: Env }>();
 
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 200;
+
 adminContactMessages.get("/", async (c) => {
-  const messages = await listContactMessages(c.env);
-  return c.json({ mensajes: messages });
+  const limit = Math.min(
+    Number(c.req.query("limit")) || DEFAULT_LIMIT,
+    MAX_LIMIT,
+  );
+  const offset = Math.max(Number(c.req.query("offset")) || 0, 0);
+
+  const { messages, total } = await listContactMessages(c.env, {
+    limit,
+    offset,
+  });
+  return c.json({ mensajes: messages, total });
 });
 
 adminContactMessages.patch("/:id/status", async (c) => {
