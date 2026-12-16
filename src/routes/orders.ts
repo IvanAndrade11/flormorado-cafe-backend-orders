@@ -7,7 +7,7 @@ import {
   CatalogShapeError,
   CatalogUnavailableError,
   fetchCatalog,
-} from "@/services/configcat";
+} from "@/services/catalog";
 import {
   buildOrderId,
   findByIdempotencyKey,
@@ -98,7 +98,7 @@ orders.post("/", async (c) => {
   let pricesVerified = true;
 
   try {
-    const catalog = await fetchCatalog(c.env.CONFIGCAT_SDK_KEY);
+    const catalog = await fetchCatalog(c.env.CATALOG_URL);
     const result = priceOrder(request, catalog);
 
     if ("failures" in result) {

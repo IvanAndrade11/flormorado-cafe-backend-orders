@@ -29,7 +29,7 @@ El checkout del frontend recolectaba toda la información de un pedido (contacto
 
 Los dos métodos de pago del negocio —**contraentrega** y **llave BRE-B**— no requieren cobro en línea, así que aquí no hay pasarela de pago. Lo que hace el servicio es:
 
-- **Recibir y validar** el pedido. El total se recalcula con los precios del catálogo de ConfigCat, nunca con los que manda el navegador, y se rechazan productos agotados o carritos con precios viejos.
+- **Recibir y validar** el pedido. El total se recalcula con los precios del catálogo que publica la tienda en `/catalogo.json`, nunca con los que manda el navegador, y se rechazan productos agotados o carritos con precios viejos.
 - **Guardarlo** en D1 antes de intentar cualquier notificación, para que un fallo de correo nunca signifique un pedido perdido.
 - **Registrar al cliente** en una ficha por su documento, con su consentimiento vigente para recibir novedades.
 - **Ligar el pedido a la cuenta del cliente**, si la tiene: una cuenta es un correo verificado con un código, sin contraseña.
@@ -70,7 +70,7 @@ También fuera del plan por fases (`FMC-0030`): actualización de `zod`/`hono` p
 | **Lenguaje**       | TypeScript 5 (strict)                                          |
 | **Validación**     | Zod 4                                                          |
 | **Base de datos**  | Cloudflare D1 (SQLite), con migraciones versionadas            |
-| **Catálogo**       | Flag `storeProducts` de ConfigCat, validado en ejecución       |
+| **Catálogo**       | `/catalogo.json` que publica la tienda, validado en ejecución  |
 | **Correo**         | Resend                                                         |
 | **Formateo**       | Prettier                                                       |
 | **Linter**         | ESLint 10 (flat config) + typescript-eslint                    |
@@ -89,12 +89,11 @@ src/
 ├── middleware/        → adminAuth (clave del panel) y rateLimit (límite por IP)
 ├── routes/            → health, orders, contact, admin*
 ├── schemas/           → validación Zod del pedido, el contacto, el catálogo y el panel
-├── services/          → orders (D1), customers, contactMessages, configcat, payments, resend, digest, alerts, turnstile
+├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile
 ├── templates/         → correo al cliente, aviso de contacto y resumen al negocio
 ├── types/             → bindings del Worker
 └── utils/constants/   → ciudades, estados, reglas de precio
 migrations/            → esquema de D1, una migración por cambio
-docs/configCat/        → estructura real del flag storeProducts
 ```
 
 **Orden de las operaciones de un pedido:** validar → recalcular el total con el catálogo → guardar cliente, pedido y líneas en un solo lote → responder → notificar en segundo plano.
@@ -171,7 +170,7 @@ npx wrangler d1 migrations apply flormorado-orders --local
 npm start
 ```
 
-Queda escuchando en `http://localhost:8787`. Para probarlo junto con el frontend en local, `.dev.vars` debe incluir `ALLOWED_ORIGINS=http://localhost:3000`.
+Queda escuchando en `http://localhost:8787`. Para probarlo junto con el frontend en local, `.dev.vars` debe incluir `ALLOWED_ORIGINS=http://localhost:3000`. El catálogo se lee de producción; para probar uno sin desplegar, `.dev.vars` puede llevar `CATALOG_URL=http://localhost:4321/catalogo.json` con la tienda corriendo en local.
 
 ---
 
@@ -182,13 +181,13 @@ Los **secretos** viven en el almacén de Cloudflare y se cargan con `npx wrangle
 | Nombre                     | Tipo     | Descripción                                             |
 | -------------------------- | -------- | ------------------------------------------------------- |
 | `DB`                       | Binding  | Base D1 `flormorado-orders`                             |
-| `CONFIGCAT_SDK_KEY`        | Secreto  | SDK key de ConfigCat, para leer el catálogo             |
 | `RESEND_API_KEY`           | Secreto  | API key de Resend                                       |
 | `ORDERS_EMAIL_TO`          | Secreto  | Buzón de la empresa que recibe el resumen y los mensajes de `/contact` |
 | `ORDERS_EMAIL_FROM`        | Variable | Remitente verificado (`info@flormoradocafe.com`)     |
 | `ALLOWED_ORIGINS`          | Variable | Orígenes autorizados por CORS, separados por coma       |
 | `BREB_KEY`                 | Variable | Llave BRE-B de la empresa                               |
 | `BREB_HOLDER`              | Variable | Titular que el cliente verá al confirmar la transferencia |
+| `CATALOG_URL`              | Variable | Catálogo que publica la tienda, contra el que se verifica cada pedido (`FMC-0054`) |
 | `ADMIN_PASSWORD`           | Secreto  | Clave del panel de pedidos — fase 4                     |
 | `TURNSTILE_SECRET_KEY`     | Secreto  | Secreto del widget de Turnstile — fase 8. Opcional: sin él no se exige el token |
 | `CUSTOMER_SESSION_SECRET`  | Secreto  | Firma el token de sesión de cuentas de cliente (`FMC-0048`). No cambia en `FMC-0053`: las sesiones abiertas siguen sirviendo |
@@ -300,6 +299,7 @@ El CI despliega solo: cada push a `main` corre los 5 checks y, si pasan, **aplic
 - Cada migración debe ser **aditiva** (tablas nuevas, columnas que aceptan nulo): entre la migración y el deploy hay unos segundos en los que el código anterior corre contra el esquema nuevo.
 - **Excepción única: `0012_customer_identity` (`FMC-0053`)** reconstruye `customers` con el documento como llave. Se autorizó porque producción solo tenía datos de prueba; en esos segundos un pedido con el código anterior falla. No es un precedente.
 - **`FMC-0053` se mezcla aquí primero y la tienda se despliega después.** La tienda anterior funciona con este backend (`/register` es alias de `/login` y las respuestas conservan su forma), pero la nueva necesita el encabezado `Authorization` en `/orders` y las rutas de cambio de correo.
+- **`FMC-0054` va al revés: primero se despliega la tienda y después se mezcla aquí.** Este backend lee el catálogo de `/catalogo.json`, que publica la tienda; si se mezcla antes, los pedidos entran sin precio verificado hasta el deploy de la tienda. Unos días después de confirmar que los pedidos entran con precio verificado, se borran el secreto `CONFIGCAT_SDK_KEY` y el flag `storeProducts` de ConfigCat.
 
 ---
 

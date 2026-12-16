@@ -20,6 +20,10 @@ ALLOWED_ORIGINS = "https://flormoradocafe.com,https://www.flormoradocafe.com"
 # estándar. Si cambia la llave, volver a pagar y copiar lo que salga.
 BREB_KEY = "0093613415"
 BREB_HOLDER = "Flormorado Cafe"
+# Catálogo contra el que se verifica cada pedido (FMC-0054). Lo publica la
+# tienda en cada deploy a partir del mismo products.json con que pinta los
+# productos, así que no hay una segunda copia que mantener.
+CATALOG_URL = "https://flormoradocafe.com/catalogo.json"
 
 [[d1_databases]]
 binding = "DB"

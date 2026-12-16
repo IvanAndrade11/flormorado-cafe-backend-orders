@@ -82,7 +82,7 @@ export const priceOrder = (
 };
 
 /**
- * Camino degradado: ConfigCat no respondió. Se acepta el pedido con lo que
+ * Camino degradado: el catálogo no cargó. Se acepta el pedido con lo que
  * mandó el navegador y se marca como no verificado, porque perder una venta es
  * peor que registrar un precio que alguien revisará antes de despachar.
  */

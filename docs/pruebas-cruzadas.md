@@ -3,7 +3,7 @@
 ## El hueco que esto cierra
 
 El frontend prueba componentes y lógica pura con Jest; este repo prueba rutas
-llamando a `app.request()` directamente, con D1/ConfigCat/Resend mockeados a
+llamando a `app.request()` directamente, con D1/el catálogo/Resend mockeados a
 mano (`src/routes/contact.test.ts` es el patrón). Ninguna de las dos suites
 levanta los dos servicios juntos ni simula un pedido real completo: cada lado
 prueba contra una copia del contrato del otro, escrita a mano (el mismo patrón
@@ -55,7 +55,7 @@ de ninguno de los dos repos.
 
 ## Qué no cubre
 
-No hay D1, ConfigCat ni Resend reales — se mockean igual que en el resto de
+No hay D1, catálogo ni Resend reales — se mockean igual que en el resto de
 la suite de este repo (este proyecto no tiene `@cloudflare/vitest-pool-workers`
 todavía, ver el `CLAUDE.md` raíz de este repo). No prueba el navegador ni la
 UI del checkout, solo el contrato HTTP que viaja entre los dos. Tampoco

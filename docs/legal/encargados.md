@@ -37,7 +37,7 @@ alguien los pide.
 
 ## Lo que no es un encargado
 
-- **ConfigCat** sirve el catálogo de productos y los textos del blog. No recibe
+- **ConfigCat** sirve los flags remotos de la tienda. No recibe
   ni almacena un solo dato de cliente, así que no entra en esta lista.
 - **Hostinger** administra el DNS de `flormoradocafe.com`. Resuelve nombres, no
   trata datos de clientes.

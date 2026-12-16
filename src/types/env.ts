@@ -1,8 +1,8 @@
 export interface Env {
   DB: D1Database;
-  // SDK key del frontend. No es un secreto real —viaja en el bundle público—
-  // pero se guarda con `wrangler secret put` por consistencia con el resto.
-  CONFIGCAT_SDK_KEY: string;
+  // Catálogo que publica la tienda (FMC-0054). Va en wrangler.toml porque es
+  // público; en local se puede apuntar a `astro dev` desde `.dev.vars`.
+  CATALOG_URL: string;
   RESEND_API_KEY: string;
   // Remitente verificado en Resend; va como variable en wrangler.toml porque
   // aparece en cada correo que enviamos.
