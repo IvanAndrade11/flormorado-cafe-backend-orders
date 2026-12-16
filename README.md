@@ -31,7 +31,8 @@ Los dos métodos de pago del negocio —**contraentrega** y **llave BRE-B**— n
 
 - **Recibir y validar** el pedido. El total se recalcula con los precios del catálogo de ConfigCat, nunca con los que manda el navegador, y se rechazan productos agotados o carritos con precios viejos.
 - **Guardarlo** en D1 antes de intentar cualquier notificación, para que un fallo de correo nunca signifique un pedido perdido.
-- **Registrar al cliente** por su celular, con su consentimiento vigente para recibir novedades.
+- **Registrar al cliente** en una ficha por su documento, con su consentimiento vigente para recibir novedades.
+- **Ligar el pedido a la cuenta del cliente**, si la tiene: una cuenta es un correo verificado con un código, sin contraseña.
 - **Indicar cómo pagar** por BRE-B: la llave y el titular de la empresa van en la respuesta y en el correo.
 - **Notificar** al cliente por correo y al negocio con un resumen cada hora, de 8am a 8pm.
 - **Recibir mensajes de contacto** del formulario de la página de contacto, guardarlos y reenviarlos al correo del negocio, con el correo del cliente como `reply-to`.
@@ -106,10 +107,20 @@ docs/configCat/        → estructura real del flag storeProducts
 
 La tabla `customers` guarda datos personales con fines comerciales, así que aplica la **Ley 1581 de 2012**: el consentimiento debe ser previo, expreso e informado, y hay que poder probarlo.
 
-- **Identidad:** el celular, que es la llave con la que WhatsApp reconoce a una persona. Cada pedido actualiza los datos del cliente con los más recientes.
+- **Ficha:** su llave es el documento (tipo y número), que llega en todos los pedidos y no cambia. Cada pedido actualiza la ficha con los datos más recientes; los celulares y correos anteriores se ven en el panel, sacados de los pedidos (`FMC-0053`).
 - **Consentimiento vigente:** lo define el último pedido. Si el cliente vuelve a comprar sin marcar la casilla de novedades, deja de recibirlas. `marketing_updated_at` solo se mueve cuando ese valor cambia.
 - **Prueba:** cada pedido guarda si el cliente marcó la casilla (`whatsapp_opt_in`) y qué versión del texto vio (`marketing_consent_version`).
-- **Lo derivable no se guarda:** número de pedidos, total comprado y fechas de compra se calculan desde `orders`.
+- **Lo derivable no se guarda:** número de pedidos, total comprado, fechas de compra y los celulares y correos usados se calculan desde `orders`.
+
+### Cuentas de cliente (`FMC-0053`)
+
+La regla es separar **lo que se prueba** de **lo que se declara**. El celular y el documento los escribe el cliente, y cualquiera puede escribir los de otra persona; lo único que se prueba es el correo, con un código de 6 dígitos.
+
+- **La cuenta es un correo verificado.** Se crea la primera vez que alguien verifica un código: no hay registro aparte ni contraseña. La ficha y la cuenta son cosas distintas: una cuenta puede comprar para varias fichas y una ficha puede tener varias cuentas.
+- **Cómo se liga un pedido a una cuenta:** si se hizo con la sesión iniciada, a esa cuenta, aunque el correo escrito sea otro. Si no, a la cuenta cuyo correo coincide. Al verificar un correo, la cuenta reclama los pedidos de invitado hechos con él que no tenían dueño.
+- **Cambio de correo:** desde la cuenta, con un código que llega al correo nuevo. Queda el historial de correos, se cierran las demás sesiones y el correo anterior recibe un aviso.
+- **Riesgo aceptado:** quien reciba una dirección que antes fue de otra persona (un correo reciclado) reclama los pedidos de invitado sin dueño hechos con ella, pero nunca los que ya tenía una cuenta.
+- **Supresión:** suprimir una ficha también anonimiza las cuentas que hicieron sus pedidos. Si la persona vuelve con el mismo correo, empieza con una cuenta nueva y vacía.
 - **Novedades por WhatsApp, a mano (`FMC-0024`).** Meta no aprobó la verificación del negocio, así que no hay envío automático por la API. La casilla de novedades y el consentimiento siguen igual, pero las novedades las manda el negocio desde su celular con la app de WhatsApp, usando la lista de clientes del panel (filtro «Autorizadas»). Por eso el consentimiento sigue versionado y revocable desde el panel.
 - **Columnas que ya nada usa:** `orders.bre_key` (la llave BRE-B que escribía el cliente, que el checkout dejó de pedir en `FMC-0025`; los pedidos anteriores la conservan), `orders.notify_whatsapp` (la casilla «confirmación también por WhatsApp», retirada) y `orders.whatsapp_status` (el estado del envío por la API). Siguen en la base porque quitar una columna no es aditivo; se borran en una migración posterior si hace falta.
 
@@ -124,6 +135,9 @@ El endpoint queda expuesto en internet, así que esta capa evita que alguien lo 
 | Bots que crean pedidos o mensajes en serie | **Turnstile** (captcha de Cloudflare, gratis) en `/orders` y `/contact`; el servidor verifica el token con `siteverify` |
 | Ráfagas desde una misma IP | **Límite de tasa** por IP: 10 pedidos, 5 mensajes de contacto y 30 llamadas al panel por minuto |
 | Usar el checkout para llenar de correos el buzón de un tercero | Límite de 3 pedidos por minuto **por correo del cliente**, además del de IP |
+| Abrir la cuenta de otra persona sabiendo su celular o su documento | La cuenta solo se abre con un código enviado a su correo; el celular y el documento no dan acceso a nada (`FMC-0053`) |
+| Averiguar si un correo es cliente | `/account/login` y `/account/email` responden igual tenga o no cuenta ese correo; `correo_en_uso` solo lo ve quien ya recibió el código |
+| Una sesión robada | El negocio la cierra con «Cerrar sesiones» en el panel, y cambiar el correo cierra las demás sesiones |
 | Adivinar la clave del panel a fuerza bruta | Límite por IP antes de verificar la clave, y comparación en tiempo constante que tampoco filtra el largo |
 | Cuerpos gigantes | Tope de 32 KB antes de leer el JSON |
 | Datos personales en cachés | `Cache-Control: no-store` en `/admin/*` |
@@ -177,7 +191,7 @@ Los **secretos** viven en el almacén de Cloudflare y se cargan con `npx wrangle
 | `BREB_HOLDER`              | Variable | Titular que el cliente verá al confirmar la transferencia |
 | `ADMIN_PASSWORD`           | Secreto  | Clave del panel de pedidos — fase 4                     |
 | `TURNSTILE_SECRET_KEY`     | Secreto  | Secreto del widget de Turnstile — fase 8. Opcional: sin él no se exige el token |
-| `CUSTOMER_SESSION_SECRET`  | Secreto  | Firma el token de sesión de cuentas de cliente (`FMC-0048`) |
+| `CUSTOMER_SESSION_SECRET`  | Secreto  | Firma el token de sesión de cuentas de cliente (`FMC-0048`). No cambia en `FMC-0053`: las sesiones abiertas siguen sirviendo |
 | `ORDER_IP_LIMITER`, `ORDER_EMAIL_LIMITER`, `CONTACT_IP_LIMITER`, `ADMIN_IP_LIMITER`, `ACCOUNT_IP_LIMITER`, `ACCOUNT_EMAIL_LIMITER` | Binding | Limitadores de tasa de `wrangler.toml` (`[[ratelimits]]`) — fase 8 y `FMC-0048` |
 
 ---
@@ -208,25 +222,28 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | Método | Ruta      | Descripción                                                     |
 | ------ | --------- | --------------------------------------------------------------- |
 | `GET`  | `/health` | Verifica que el servicio está arriba. Abierto a cualquier origen |
-| `POST` | `/orders` | Crea un pedido. Solo acepta llamadas desde los orígenes autorizados |
+| `POST` | `/orders` | Crea un pedido. Solo acepta llamadas desde los orígenes autorizados. Con `Authorization: Bearer <token>` de una cuenta, el pedido queda en esa cuenta; un token inválido se ignora y el pedido se crea igual |
 | `POST` | `/contact` | Guarda y reenvía un mensaje del formulario de contacto al correo del negocio. Devuelve `radicado` y `fecha`, que la Ley 1480 exige entregarle al cliente por cada PQR. Solo acepta llamadas desde los orígenes autorizados |
 | `GET`  | `/admin/orders` | Lista pedidos (`limit`, `offset`, `status` y `q`, que busca por número de pedido, documento, celular, correo o nombre completo). Requiere `Authorization: Bearer <ADMIN_PASSWORD>` |
 | `GET`  | `/admin/orders/:id` | Detalle de un pedido: productos, historial de estado y notificaciones |
 | `PATCH` | `/admin/orders/:id/status` | Cambia el estado del pedido, validando la transición según el método de pago |
-| `GET`  | `/admin/customers` | Lista clientes con pedidos y total comprado calculados desde `orders` (`limit`, `offset`, `marketing` = `1` autorizadas o `0` de baja, y `q`, que busca por nombre completo, celular, correo o documento) |
-| `GET`  | `/admin/customers/:id` | Detalle de un cliente: sus datos y su historial de pedidos con lo que respondió en la casilla de novedades (prueba del consentimiento) |
+| `GET`  | `/admin/customers` | Lista fichas con pedidos y total comprado calculados desde `orders` (`limit`, `offset`, `marketing` = `1` autorizadas o `0` de baja, y `q`, que busca por nombre completo, documento, y cualquier celular o correo usado en sus pedidos o en sus cuentas) |
+| `GET`  | `/admin/customers/:id` | Detalle de una ficha: sus datos, su historial de pedidos con lo que respondió en la casilla de novedades (prueba del consentimiento), los `celulares` y `correos` que ha usado y las `cuentas` que hicieron sus pedidos, con sus correos anteriores |
 | `PATCH` | `/admin/customers/:id/opt-out` | Da de baja las novedades de un cliente (Ley 1581) |
-| `PATCH` | `/admin/customers/:id/suppress` | Atiende una solicitud de supresión: anonimiza la ficha y borra los mensajes de contacto. Los pedidos se conservan (soporte contable) |
+| `PATCH` | `/admin/customers/:id/suppress` | Atiende una solicitud de supresión: anonimiza la ficha y las cuentas que hicieron sus pedidos, y borra los mensajes de contacto de todos sus correos. Devuelve `mensajesBorrados` y `cuentasCerradas`. Los pedidos se conservan (soporte contable) |
+| `PATCH` | `/admin/accounts/:id/close-sessions` | Cierra todas las sesiones de una cuenta y descarta sus códigos pendientes. La cuenta, la ficha y los pedidos no cambian |
 | `GET`  | `/admin/contact-messages` | Lista los mensajes del formulario de contacto |
 | `PATCH` | `/admin/contact-messages/:id/status` | Marca un mensaje como `atendido` o `nuevo` |
-| `POST` | `/account/register` | Busca o crea la cuenta por celular y manda un código de 6 dígitos al correo dado |
-| `POST` | `/account/login` | Manda un código de 6 dígitos a una cuenta ya verificada por ese correo |
-| `POST` | `/account/verify` | Verifica el código y devuelve el token de sesión (`Bearer`, 14 días) |
-| `GET`  | `/account/me` | Perfil de la cuenta. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
-| `GET`  | `/account/orders` | Historial de pedidos de la cuenta, invitado incluido (por celular). Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `POST` | `/account/login` | Manda un código de 6 dígitos al correo dado, tenga o no cuenta. Responde lo mismo en los dos casos |
+| `POST` | `/account/register` | Alias de `/account/login`, para la tienda anterior a `FMC-0053`; el `phone` que manda se ignora |
+| `POST` | `/account/verify` | Verifica el código, crea la cuenta si no existía, reclama los pedidos de invitado de ese correo y devuelve el token de sesión (`Bearer`, 14 días) |
+| `GET`  | `/account/me` | Correo de la cuenta y, para precargar el checkout, nombre, apellido, celular y ciudad de su último pedido. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `GET`  | `/account/orders` | Historial de pedidos de la cuenta. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 | `GET`  | `/account/orders/:id` | Detalle de un pedido de la cuenta: productos, desglose del total y dirección de entrega. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `POST` | `/account/email` | Pide el cambio de correo: manda un código al correo nuevo. Requiere `Authorization: Bearer <token>` |
+| `POST` | `/account/email/verify` | Verifica el código del cambio, cambia el correo, cierra las demás sesiones, avisa al correo anterior y devuelve `{token, correo}`. Requiere `Authorization: Bearer <token>` |
 
-`POST /orders`, `POST /contact`, `POST /account/register` y `POST /account/login` aceptan el encabezado opcional `X-Turnstile-Token` con el token del widget de Turnstile; se exige solo cuando existe `TURNSTILE_SECRET_KEY`. Ver [Seguridad](#-seguridad).
+`POST /orders`, `POST /contact`, `POST /account/login` (y su alias `/register`) y `POST /account/email` aceptan el encabezado opcional `X-Turnstile-Token` con el token del widget de Turnstile; se exige solo cuando existe `TURNSTILE_SECRET_KEY`. Ver [Seguridad](#-seguridad).
 
 Respuestas de `POST /orders`:
 
@@ -263,11 +280,11 @@ Respuestas de `/account/*`:
 
 | Código | Cuándo |
 | ------ | ------ |
-| `400`  | Datos inválidos, con el detalle por campo |
-| `401`  | `/account/me`, `/account/orders` o `/account/orders/:id` sin `Authorization: Bearer <token>` válido, o el código no coincidió (`codigo_incorrecto`) |
+| `400`  | Datos inválidos, con el detalle por campo, o `/account/email` con el mismo correo que ya tiene la cuenta (`mismo_correo`) |
+| `401`  | Una ruta con sesión sin `Authorization: Bearer <token>` válido (`no_autorizado`), o el código no coincidió (`codigo_incorrecto`) |
 | `403`  | Turnstile rechazó el token (o no llegó y es obligatorio) |
-| `404`  | `/account/login` con un correo sin cuenta verificada, la cuenta ya no existe, o `/account/orders/:id` con un pedido que no existe o no es de esa cuenta (`pedido_no_encontrado`) |
-| `409`  | `/account/register` con un correo que ya es la identidad verificada de otra cuenta (`correo_en_uso`) |
+| `404`  | `/account/orders/:id` con un pedido que no existe o no es de esa cuenta (`pedido_no_encontrado`). `/account/login` nunca responde 404 |
+| `409`  | `/account/email/verify` con un correo que ya es de otra cuenta (`correo_en_uso`) |
 | `410`  | El código ya no existe o venció (`codigo_no_encontrado` / `codigo_vencido`) |
 | `429`  | Demasiadas peticiones desde la misma IP o para el mismo correo, o demasiados intentos fallidos del código (`intentos_agotados`) |
 | `502`  | No se pudo enviar el código por correo |
@@ -281,6 +298,8 @@ El CI despliega solo: cada push a `main` corre los 5 checks y, si pasan, **aplic
 - Si las migraciones fallan, el Worker no se publica y producción sigue con el código anterior.
 - El token `CLOUDFLARE_API_TOKEN` necesita permiso de **D1: Edit** además de los de Workers.
 - Cada migración debe ser **aditiva** (tablas nuevas, columnas que aceptan nulo): entre la migración y el deploy hay unos segundos en los que el código anterior corre contra el esquema nuevo.
+- **Excepción única: `0012_customer_identity` (`FMC-0053`)** reconstruye `customers` con el documento como llave. Se autorizó porque producción solo tenía datos de prueba; en esos segundos un pedido con el código anterior falla. No es un precedente.
+- **`FMC-0053` se mezcla aquí primero y la tienda se despliega después.** La tienda anterior funciona con este backend (`/register` es alias de `/login` y las respuestas conservan su forma), pero la nueva necesita el encabezado `Authorization` en `/orders` y las rutas de cambio de correo.
 
 ---
 
