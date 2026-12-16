@@ -14,12 +14,13 @@ const contact = z.object({
   name: z.string().trim().min(3).max(20),
   surname: z.string().trim().min(3).max(20),
   // Mismo patrón que el frontend, no el validador de email de Zod: uno más
-  // estricto rechazaría correos que el checkout ya aceptó.
+  // estricto rechazaría correos que el checkout ya aceptó. Tope de 100 como en
+  // contacto: 30 cortaba correos corporativos con dominio de país (FMC-0053).
   email: z
     .string()
     .trim()
     .min(5)
-    .max(30)
+    .max(100)
     .regex(/^.+@.+\.[a-zA-Z]{2,}$/, "correo electrónico inválido"),
   phone: z
     .string()

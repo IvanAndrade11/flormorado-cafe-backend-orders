@@ -135,28 +135,30 @@ export interface PersistArgs {
   request: OrderRequest;
   priced: PricedOrder;
   pricesVerified: boolean;
+  /** La cuenta de la sesión iniciada, si el pedido llegó con un token válido. */
+  accountId: number | null;
   now: Date;
 }
 
 export const persistOrder = async (env: Env, args: PersistArgs) => {
-  const { orderId, request, priced, pricesVerified, now } = args;
+  const { orderId, request, priced, pricesVerified, accountId, now } = args;
   const { contact, delivery, payment } = request;
   const timestamp = now.toISOString();
 
-  // Los datos del cliente los define el último pedido, consentimiento incluido:
-  // sin la casilla marcada, deja de recibir novedades. La fecha del
-  // consentimiento solo se mueve cuando el valor cambia.
+  // La ficha es del documento (FMC-0053) y sus datos los define el último
+  // pedido, consentimiento incluido: sin la casilla marcada, deja de recibir
+  // novedades. La fecha del consentimiento solo se mueve cuando el valor
+  // cambia. Los celulares y correos anteriores quedan en `orders`.
   const upsertCustomer = env.DB.prepare(
     `INSERT INTO customers (
-       phone, name, surname, email, document_type, document_number, city,
+       document_type, document_number, phone, name, surname, email, city,
        whatsapp_marketing, marketing_updated_at, created_at, updated_at
      ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?9)
-     ON CONFLICT (phone) DO UPDATE SET
+     ON CONFLICT (document_type, document_number) DO UPDATE SET
+       phone = excluded.phone,
        name = excluded.name,
        surname = excluded.surname,
        email = excluded.email,
-       document_type = excluded.document_type,
-       document_number = excluded.document_number,
        city = excluded.city,
        marketing_updated_at = CASE
          WHEN customers.whatsapp_marketing <> excluded.whatsapp_marketing
@@ -166,25 +168,27 @@ export const persistOrder = async (env: Env, args: PersistArgs) => {
        whatsapp_marketing = excluded.whatsapp_marketing,
        updated_at = excluded.updated_at`,
   ).bind(
+    payment.documentType,
+    payment.documentNumber,
     contact.phone,
     contact.name,
     contact.surname,
     contact.email,
-    payment.documentType,
-    payment.documentNumber,
     delivery.city,
     contact.whatsappOptIn ? 1 : 0,
     timestamp,
   );
 
-  // El cliente se busca por celular dentro del mismo lote: el upsert de arriba
-  // ya corrió cuando llega esta instrucción.
+  // La ficha se busca por documento dentro del mismo lote: el upsert de arriba
+  // ya corrió cuando llega esta instrucción. La cuenta es la de la sesión, y
+  // sin sesión la del correo escrito, si es el de una cuenta.
   //
   // Cuidado al agregar o quitar una columna: los `?N` son posicionales y van en
-  // orden salvo `customer_id`, que lleva la subconsulta, así que hay que
-  // renumerar todo lo que venga después y dejar tantos `?N` como valores tenga
-  // el `.bind(...)`. Las pruebas no ejecutan este SQL (no hay binding de D1),
-  // así que un descuadre solo se ve en producción: así se rompió en FMC-0025.
+  // orden salvo `customer_id` y `account_id`, que llevan subconsulta, así que
+  // hay que renumerar todo lo que venga después y dejar tantos `?N` como
+  // valores tenga el `.bind(...)`. Las pruebas no ejecutan este SQL (no hay
+  // binding de D1), así que un descuadre solo se ve en producción: así se
+  // rompió en FMC-0025.
   const insertOrder = env.DB.prepare(
     `INSERT INTO orders (
        id, created_at, status, idempotency_key,
@@ -192,11 +196,13 @@ export const persistOrder = async (env: Env, args: PersistArgs) => {
        city, neighborhood, address, additional_info,
        document_type, document_number, payment_method,
        subtotal, shipping, total, prices_verified,
-       customer_id, marketing_consent_version, privacy_policy_version,
-       terms_version
+       customer_id, account_id,
+       marketing_consent_version, privacy_policy_version, terms_version
      ) VALUES (
        ?1,?2,'nuevo',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
-       (SELECT id FROM customers WHERE phone = ?7), ?20, ?21, ?22
+       (SELECT id FROM customers WHERE document_type = ?13 AND document_number = ?14),
+       COALESCE(?20, (SELECT id FROM accounts WHERE email = lower(?6))),
+       ?21, ?22, ?23
      )`,
   ).bind(
     orderId,
@@ -218,6 +224,7 @@ export const persistOrder = async (env: Env, args: PersistArgs) => {
     priced.totals.shipping,
     priced.totals.total,
     pricesVerified ? 1 : 0,
+    accountId,
     contact.marketingConsentVersion ?? null,
     contact.privacyPolicyVersion ?? null,
     contact.termsVersion ?? null,

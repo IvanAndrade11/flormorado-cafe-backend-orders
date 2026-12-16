@@ -2,6 +2,7 @@ import { Hono } from "hono";
 
 import { clientIp, tooManyRequests, withinLimit } from "@/middleware/rateLimit";
 import { orderRequestSchema } from "@/schemas/order";
+import { accountFromAuthorization } from "@/services/accounts";
 import {
   CatalogShapeError,
   CatalogUnavailableError,
@@ -126,6 +127,15 @@ orders.post("/", async (c) => {
   const now = new Date();
   const paymentInstructions = breBInstructions(c.env, request.payment.method);
 
+  // Con la sesión iniciada el pedido es de la cuenta aunque el correo escrito
+  // sea otro (FMC-0053). Un token inválido, vencido o que no se pudo comprobar
+  // solo deja el pedido sin sesión: nunca se rechaza una venta por eso.
+  const sessionAccount = await accountFromAuthorization(
+    c.env,
+    c.req.header("Authorization"),
+    now,
+  ).catch(() => null);
+
   for (let attempt = 0; attempt < 2; attempt++) {
     const orderId = await buildOrderId(c.env.DB, now);
 
@@ -135,6 +145,7 @@ orders.post("/", async (c) => {
         request,
         priced,
         pricesVerified,
+        accountId: sessionAccount?.id ?? null,
         now,
       });
 

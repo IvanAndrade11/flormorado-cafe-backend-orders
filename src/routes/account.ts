@@ -1,38 +1,46 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 
-import { customerAuth, type CustomerSession } from "@/middleware/customerAuth";
+import { customerAuth, type AccountSession } from "@/middleware/customerAuth";
 import { clientIp, tooManyRequests, withinLimit } from "@/middleware/rateLimit";
 import {
+  emailChangeRequestSchema,
+  emailChangeVerifySchema,
   loginRequestSchema,
-  registerRequestSchema,
   verifyRequestSchema,
 } from "@/schemas/account";
 import {
   issueLoginCode,
   signSessionToken,
   verifyLoginCode,
+  type CodeTarget,
+  type VerifyCodeFailure,
 } from "@/services/accountAuth";
 import {
-  emailVerifiedByAnotherCustomer,
-  findOrCreateCustomerByPhone,
-  findVerifiedCustomerByEmail,
-  getAccountCustomerById,
-  getCustomerOrderDetail,
-  listCustomerOrders,
-  markEmailVerified,
-} from "@/services/customers";
+  changeAccountEmail,
+  emailTakenByAnotherAccount,
+  findOrCreateAccount,
+  getAccountOrderDetail,
+  getAccountProfile,
+  listAccountOrders,
+} from "@/services/accounts";
 import { sendEmail } from "@/services/resend";
 import { verifyTurnstile } from "@/services/turnstile";
+import {
+  emailChangedHtml,
+  emailChangedSubject,
+} from "@/templates/accountEmailChanged";
 import {
   verificationCodeHtml,
   verificationCodeSubject,
 } from "@/templates/accountVerificationCode";
 import type { Env } from "@/types/env";
 
-export const account = new Hono<{
+type AccountEnv = {
   Bindings: Env;
-  Variables: { customerSession: CustomerSession };
-}>();
+  Variables: { accountSession: AccountSession };
+};
+
+export const account = new Hono<AccountEnv>();
 
 const invalidBody = (issues: { path: PropertyKey[]; message: string }[]) => ({
   error: "datos_invalidos",
@@ -41,61 +49,31 @@ const invalidBody = (issues: { path: PropertyKey[]; message: string }[]) => ({
 
 const sendCode = async (
   env: Env,
-  customerId: number,
+  target: CodeTarget,
   email: string,
   now: Date,
 ) => {
-  const { code } = await issueLoginCode(env, customerId, email, now);
+  const { code } = await issueLoginCode(env, target, email, now);
   return sendEmail({
     apiKey: env.RESEND_API_KEY,
     from: env.ORDERS_EMAIL_FROM,
     to: email,
-    subject: verificationCodeSubject(),
-    html: verificationCodeHtml(code),
+    subject: verificationCodeSubject(target.purpose),
+    html: verificationCodeHtml(code, target.purpose),
   });
 };
 
-account.post("/register", async (c) => {
-  const body = await c.req.json().catch(() => null);
-  if (body === null) return c.json({ error: "json_invalido" }, 400);
+const codeFailureStatus = (failure: VerifyCodeFailure["code"]) =>
+  failure === "intentos_agotados"
+    ? 429
+    : failure === "codigo_incorrecto"
+      ? 401
+      : 410;
 
-  const parsed = registerRequestSchema.safeParse(body);
-  if (!parsed.success) return c.json(invalidBody(parsed.error.issues), 400);
-
-  const { phone, email } = parsed.data;
-
-  const human = await verifyTurnstile(c.env, {
-    token: c.req.header("X-Turnstile-Token"),
-    ip: clientIp(c),
-    idempotencyKey: `register:${phone}:${email}`,
-    action: "account",
-  });
-  if (!human.ok) {
-    return c.json({ error: "verificacion_fallida", motivo: human.reason }, 403);
-  }
-
-  const emailAllowed = await withinLimit(
-    c.env.ACCOUNT_EMAIL_LIMITER,
-    `account-email:${email}`,
-  );
-  if (!emailAllowed) return tooManyRequests(c);
-
-  const now = new Date();
-  const customer = await findOrCreateCustomerByPhone(c.env, phone, email, now);
-
-  // Si el celular ya tenía cuenta, esto solo decide si ESE correo en
-  // particular es de otra cuenta -- no hay ambigüedad que resolver.
-  if (await emailVerifiedByAnotherCustomer(c.env, email, customer.id)) {
-    return c.json({ error: "correo_en_uso" }, 409);
-  }
-
-  const sent = await sendCode(c.env, customer.id, email, now);
-  if (!sent.ok) return c.json({ error: "no_se_pudo_enviar" }, 502);
-
-  return c.json({ enviado: true });
-});
-
-account.post("/login", async (c) => {
+// Cualquier correo recibe su código y nunca se responde 404: la cuenta se crea
+// al verificar, así que el registro ya no pide celular y desde fuera no se
+// puede saber si un correo tiene cuenta (FMC-0053).
+const requestLoginCode = async (c: Context<AccountEnv>) => {
   const body = await c.req.json().catch(() => null);
   if (body === null) return c.json({ error: "json_invalido" }, 400);
 
@@ -120,14 +98,21 @@ account.post("/login", async (c) => {
   );
   if (!emailAllowed) return tooManyRequests(c);
 
-  const customer = await findVerifiedCustomerByEmail(c.env, email);
-  if (!customer) return c.json({ error: "cuenta_no_encontrada" }, 404);
-
-  const sent = await sendCode(c.env, customer.id, email, new Date());
+  const sent = await sendCode(
+    c.env,
+    { purpose: "ingreso", email },
+    email,
+    new Date(),
+  );
   if (!sent.ok) return c.json({ error: "no_se_pudo_enviar" }, 502);
 
   return c.json({ enviado: true });
-});
+};
+
+account.post("/login", requestLoginCode);
+// Alias para la tienda anterior, que primero pedía el celular: el celular ya
+// no identifica a nadie y Zod lo descarta.
+account.post("/register", requestLoginCode);
 
 account.post("/verify", async (c) => {
   const body = await c.req.json().catch(() => null);
@@ -138,29 +123,22 @@ account.post("/verify", async (c) => {
 
   const { email, code } = parsed.data;
   const now = new Date();
-  const result = await verifyLoginCode(c.env, email, code, now);
+  const result = await verifyLoginCode(
+    c.env,
+    { purpose: "ingreso", email },
+    code,
+    now,
+  );
 
   if ("code" in result) {
-    const status =
-      result.code === "intentos_agotados"
-        ? 429
-        : result.code === "codigo_incorrecto"
-          ? 401
-          : 410;
-    return c.json({ error: result.code }, status);
+    return c.json({ error: result.code }, codeFailureStatus(result.code));
   }
 
-  const customer = await getAccountCustomerById(c.env, result.customerId);
-  if (!customer) return c.json({ error: "cuenta_no_encontrada" }, 404);
-
-  if (!customer.email_verified_at) {
-    await markEmailVerified(c.env, customer.id, email, now);
-  }
-
+  const found = await findOrCreateAccount(c.env, result.email, now);
   const token = await signSessionToken(
     c.env,
-    customer.id,
-    customer.session_version,
+    found.id,
+    found.session_version,
     now,
   );
 
@@ -170,41 +148,24 @@ account.post("/verify", async (c) => {
 // Cada petición autenticada devuelve un token nuevo (ventana deslizante de 14
 // días): un cliente activo nunca se desconecta solo.
 account.get("/me", customerAuth, async (c) => {
-  const session = c.get("customerSession");
-  const customer = await getAccountCustomerById(c.env, session.customerId);
-  if (!customer) return c.json({ error: "cuenta_no_encontrada" }, 404);
+  const { account: current } = c.get("accountSession");
 
   const now = new Date();
-  const token = await signSessionToken(
-    c.env,
-    customer.id,
-    customer.session_version,
-    now,
-  );
+  const [token, perfil] = await Promise.all([
+    signSessionToken(c.env, current.id, current.session_version, now),
+    getAccountProfile(c.env, current.id),
+  ]);
 
-  return c.json({
-    token,
-    cliente: {
-      correo: customer.email,
-      celular: customer.phone,
-      // Vacíos si todavía no ha comprado: los trae el último pedido. Solo
-      // sirven para precargar el checkout, nunca como prueba de identidad.
-      nombre: customer.name,
-      apellido: customer.surname,
-      ciudad: customer.city,
-    },
-  });
+  return c.json({ token, cliente: { correo: current.email, ...perfil } });
 });
 
 account.get("/orders", customerAuth, async (c) => {
-  const session = c.get("customerSession");
-  const customer = await getAccountCustomerById(c.env, session.customerId);
-  if (!customer) return c.json({ error: "cuenta_no_encontrada" }, 404);
+  const { account: current } = c.get("accountSession");
 
   const now = new Date();
   const [token, pedidos] = await Promise.all([
-    signSessionToken(c.env, customer.id, customer.session_version, now),
-    listCustomerOrders(c.env, customer.id),
+    signSessionToken(c.env, current.id, current.session_version, now),
+    listAccountOrders(c.env, current.id),
   ]);
 
   return c.json({ token, pedidos });
@@ -213,17 +174,113 @@ account.get("/orders", customerAuth, async (c) => {
 // El detalle (productos, dirección, desglose) es más pesado que la fila de la
 // lista, así que vive en su propia ruta y no en `/orders`.
 account.get("/orders/:id", customerAuth, async (c) => {
-  const session = c.get("customerSession");
-  const customer = await getAccountCustomerById(c.env, session.customerId);
-  if (!customer) return c.json({ error: "cuenta_no_encontrada" }, 404);
+  const { account: current } = c.get("accountSession");
 
   const now = new Date();
   const [token, pedido] = await Promise.all([
-    signSessionToken(c.env, customer.id, customer.session_version, now),
-    getCustomerOrderDetail(c.env, customer.id, c.req.param("id")),
+    signSessionToken(c.env, current.id, current.session_version, now),
+    getAccountOrderDetail(c.env, current.id, c.req.param("id")),
   ]);
 
   if (!pedido) return c.json({ error: "pedido_no_encontrado" }, 404);
 
   return c.json({ token, pedido });
+});
+
+// Primer paso del cambio de correo: el código va al correo nuevo, que es lo
+// que hay que probar. No se dice aquí si ese correo ya es de otra cuenta, por
+// la misma razón que `/login`; eso lo sabe solo quien recibe el código.
+account.post("/email", customerAuth, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (body === null) return c.json({ error: "json_invalido" }, 400);
+
+  const parsed = emailChangeRequestSchema.safeParse(body);
+  if (!parsed.success) return c.json(invalidBody(parsed.error.issues), 400);
+
+  const { account: current } = c.get("accountSession");
+  const { email } = parsed.data;
+  if (email === current.email) return c.json({ error: "mismo_correo" }, 400);
+
+  const human = await verifyTurnstile(c.env, {
+    token: c.req.header("X-Turnstile-Token"),
+    ip: clientIp(c),
+    idempotencyKey: `email-change:${current.id}:${email}`,
+    action: "account",
+  });
+  if (!human.ok) {
+    return c.json({ error: "verificacion_fallida", motivo: human.reason }, 403);
+  }
+
+  const emailAllowed = await withinLimit(
+    c.env.ACCOUNT_EMAIL_LIMITER,
+    `account-email:${email}`,
+  );
+  if (!emailAllowed) return tooManyRequests(c);
+
+  const sent = await sendCode(
+    c.env,
+    { purpose: "cambio_correo", accountId: current.id },
+    email,
+    new Date(),
+  );
+  if (!sent.ok) return c.json({ error: "no_se_pudo_enviar" }, 502);
+
+  return c.json({ enviado: true });
+});
+
+account.post("/email/verify", customerAuth, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (body === null) return c.json({ error: "json_invalido" }, 400);
+
+  const parsed = emailChangeVerifySchema.safeParse(body);
+  if (!parsed.success) return c.json(invalidBody(parsed.error.issues), 400);
+
+  const { account: current } = c.get("accountSession");
+  const now = new Date();
+  const result = await verifyLoginCode(
+    c.env,
+    { purpose: "cambio_correo", accountId: current.id },
+    parsed.data.code,
+    now,
+  );
+
+  if ("code" in result) {
+    return c.json({ error: result.code }, codeFailureStatus(result.code));
+  }
+
+  if (await emailTakenByAnotherAccount(c.env, result.email, current.id)) {
+    return c.json({ error: "correo_en_uso" }, 409);
+  }
+
+  const changed = await changeAccountEmail(c.env, current, result.email, now);
+  if (changed.code === "correo_en_uso") {
+    return c.json({ error: "correo_en_uso" }, 409);
+  }
+
+  // Al correo anterior, en segundo plano: el cambio ya quedó hecho, y si no lo
+  // pidió su dueño este aviso es lo que le cuenta que alguien entró.
+  c.executionCtx.waitUntil(
+    sendEmail({
+      apiKey: c.env.RESEND_API_KEY,
+      from: c.env.ORDERS_EMAIL_FROM,
+      to: current.email,
+      subject: emailChangedSubject(),
+      html: emailChangedHtml(changed.account.email),
+    }).then((sent) => {
+      if (!sent.ok) {
+        console.error("aviso_cambio_correo_fallido", { error: sent.error });
+      }
+    }),
+  );
+
+  // La sesión que hizo el cambio sigue abierta con un token nuevo; las demás
+  // quedaron cerradas al subir `session_version`.
+  const token = await signSessionToken(
+    c.env,
+    changed.account.id,
+    changed.account.session_version,
+    now,
+  );
+
+  return c.json({ token, correo: changed.account.email });
 });
