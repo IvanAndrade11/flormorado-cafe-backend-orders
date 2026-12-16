@@ -9,10 +9,14 @@ import {
   verifyRequestSchema,
 } from "@/schemas/account";
 import {
-  issueLoginCode,
+  confirmLoginCode,
+  discardLoginCode,
+  reserveLoginCode,
   signSessionToken,
   verifyLoginCode,
+  type CodeQuota,
   type CodeTarget,
+  type DailyLimit,
   type VerifyCodeFailure,
 } from "@/services/accountAuth";
 import {
@@ -47,20 +51,65 @@ const invalidBody = (issues: { path: PropertyKey[]; message: string }[]) => ({
   campos: issues.map((i) => ({ campo: i.path.join("."), mensaje: i.message })),
 });
 
+type SendCodeResult =
+  | { kind: "enviado"; quota: CodeQuota }
+  | { kind: "limite_diario"; limit: DailyLimit }
+  | { kind: "no_se_pudo_enviar" };
+
 const sendCode = async (
   env: Env,
   target: CodeTarget,
   email: string,
   now: Date,
-) => {
-  const { code } = await issueLoginCode(env, target, email, now);
-  return sendEmail({
+): Promise<SendCodeResult> => {
+  const reserved = await reserveLoginCode(env, target, email, now);
+  if (!reserved.ok) {
+    return {
+      kind: "limite_diario",
+      limit: { scope: reserved.scope, availableAt: reserved.availableAt },
+    };
+  }
+
+  const sent = await sendEmail({
     apiKey: env.RESEND_API_KEY,
     from: env.ORDERS_EMAIL_FROM,
     to: email,
     subject: verificationCodeSubject(target.purpose),
-    html: verificationCodeHtml(code, target.purpose),
+    html: verificationCodeHtml(reserved.code, target.purpose),
   });
+  if (!sent.ok) {
+    await discardLoginCode(env, reserved.id);
+    return { kind: "no_se_pudo_enviar" };
+  }
+
+  const quota = await confirmLoginCode(env, target, reserved.id, email, now);
+  return { kind: "enviado", quota };
+};
+
+const dailyLimitBody = (limit: DailyLimit) => ({
+  error: "limite_diario",
+  alcance: limit.scope,
+  disponibleDesde: limit.availableAt,
+});
+
+// El frontend apaga «Pedir otro código» con `codigosRestantes` en 0, y con el
+// tope ya alcanzado sabe desde cuándo podrá pedir otro (FMC-0056).
+const sentCodeBody = ({ remaining, limit }: CodeQuota) => ({
+  enviado: true,
+  codigosRestantes: remaining,
+  ...(limit
+    ? { alcance: limit.scope, disponibleDesde: limit.availableAt }
+    : {}),
+});
+
+const sendCodeResponse = (c: Context, result: SendCodeResult) => {
+  if (result.kind === "limite_diario") {
+    return c.json(dailyLimitBody(result.limit), 429);
+  }
+  if (result.kind === "no_se_pudo_enviar") {
+    return c.json({ error: "no_se_pudo_enviar" }, 502);
+  }
+  return c.json(sentCodeBody(result.quota));
 };
 
 const codeFailureStatus = (failure: VerifyCodeFailure["code"]) =>
@@ -69,6 +118,13 @@ const codeFailureStatus = (failure: VerifyCodeFailure["code"]) =>
     : failure === "codigo_incorrecto"
       ? 401
       : 410;
+
+// `intentosRestantes` le deja al frontend apagar «Entrar» con el último fallo,
+// sin esperar a que un sexto intento le responda `intentos_agotados`.
+const codeFailureBody = (failure: VerifyCodeFailure) =>
+  failure.code === "codigo_incorrecto"
+    ? { error: failure.code, intentosRestantes: failure.remaining }
+    : { error: failure.code };
 
 // Cualquier correo recibe su código y nunca se responde 404: la cuenta se crea
 // al verificar, así que el registro ya no pide celular y desde fuera no se
@@ -98,15 +154,13 @@ const requestLoginCode = async (c: Context<AccountEnv>) => {
   );
   if (!emailAllowed) return tooManyRequests(c);
 
-  const sent = await sendCode(
+  const result = await sendCode(
     c.env,
     { purpose: "ingreso", email },
     email,
     new Date(),
   );
-  if (!sent.ok) return c.json({ error: "no_se_pudo_enviar" }, 502);
-
-  return c.json({ enviado: true });
+  return sendCodeResponse(c, result);
 };
 
 account.post("/login", requestLoginCode);
@@ -131,7 +185,7 @@ account.post("/verify", async (c) => {
   );
 
   if ("code" in result) {
-    return c.json({ error: result.code }, codeFailureStatus(result.code));
+    return c.json(codeFailureBody(result), codeFailureStatus(result.code));
   }
 
   const found = await findOrCreateAccount(c.env, result.email, now);
@@ -217,15 +271,13 @@ account.post("/email", customerAuth, async (c) => {
   );
   if (!emailAllowed) return tooManyRequests(c);
 
-  const sent = await sendCode(
+  const result = await sendCode(
     c.env,
     { purpose: "cambio_correo", accountId: current.id },
     email,
     new Date(),
   );
-  if (!sent.ok) return c.json({ error: "no_se_pudo_enviar" }, 502);
-
-  return c.json({ enviado: true });
+  return sendCodeResponse(c, result);
 });
 
 account.post("/email/verify", customerAuth, async (c) => {
@@ -245,7 +297,7 @@ account.post("/email/verify", customerAuth, async (c) => {
   );
 
   if ("code" in result) {
-    return c.json({ error: result.code }, codeFailureStatus(result.code));
+    return c.json(codeFailureBody(result), codeFailureStatus(result.code));
   }
 
   if (await emailTakenByAnotherAccount(c.env, result.email, current.id)) {

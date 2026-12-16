@@ -136,6 +136,8 @@ El endpoint queda expuesto en internet, así que esta capa evita que alguien lo 
 | Usar el checkout para llenar de correos el buzón de un tercero | Límite de 3 pedidos por minuto **por correo del cliente**, además del de IP |
 | Abrir la cuenta de otra persona sabiendo su celular o su documento | La cuenta solo se abre con un código enviado a su correo; el celular y el documento no dan acceso a nada (`FMC-0053`) |
 | Adivinar un código de 6 dígitos con peticiones simultáneas | Cada intento se gasta en una sola instrucción antes de comparar: 5 intentos por código, lleguen como lleguen (`FMC-0055`) |
+| Adivinar un código pidiendo códigos nuevos sin fin | Máximo 3 códigos por correo cada 24 horas, o sea 15 intentos al día (`FMC-0056`). Un código cuyo correo no salió se borra en vez de quedar vivo para adivinarlo |
+| Agotar la cuota de 100 correos diarios de Resend con códigos | Máximo 30 códigos de cuenta por día UTC entre todos los correos, el mismo día con que cuenta Resend: los pedidos, el resumen y las alertas siempre tienen cupo (`FMC-0056`) |
 | Averiguar si un correo es cliente | `/account/login` y `/account/email` responden igual tenga o no cuenta ese correo; `correo_en_uso` solo lo ve quien ya recibió el código |
 | Una sesión robada | El negocio la cierra con «Cerrar sesiones» en el panel, y cambiar el correo cierra las demás sesiones |
 | Adivinar la clave del panel a fuerza bruta | Límite por IP antes de verificar la clave, y comparación en tiempo constante que tampoco filtra el largo |
@@ -236,7 +238,7 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `PATCH` | `/admin/accounts/:id/close-sessions` | Cierra todas las sesiones de una cuenta y descarta sus códigos pendientes. La cuenta, la ficha y los pedidos no cambian |
 | `GET`  | `/admin/contact-messages` | Lista los mensajes del formulario de contacto, los más recientes primero (`limit`, `offset`; devuelve `total`, `FMC-0055`) |
 | `PATCH` | `/admin/contact-messages/:id/status` | Marca un mensaje como `atendido` o `nuevo` |
-| `POST` | `/account/login` | Manda un código de 6 dígitos al correo dado, tenga o no cuenta. Responde lo mismo en los dos casos |
+| `POST` | `/account/login` | Manda un código de 6 dígitos al correo dado, tenga o no cuenta. Responde lo mismo en los dos casos: `{enviado, codigosRestantes}`, y con `codigosRestantes` en 0 también `alcance` y `disponibleDesde` |
 | `POST` | `/account/register` | Alias de `/account/login`, para la tienda anterior a `FMC-0053`; el `phone` que manda se ignora |
 | `POST` | `/account/verify` | Verifica el código, crea la cuenta si no existía, reclama los pedidos de invitado de ese correo y devuelve el token de sesión (`Bearer`, 14 días) |
 | `GET`  | `/account/me` | Correo de la cuenta y, para precargar el checkout, nombre, apellido, celular y ciudad de su último pedido. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
@@ -283,12 +285,12 @@ Respuestas de `/account/*`:
 | Código | Cuándo |
 | ------ | ------ |
 | `400`  | Datos inválidos, con el detalle por campo, o `/account/email` con el mismo correo que ya tiene la cuenta (`mismo_correo`) |
-| `401`  | Una ruta con sesión sin `Authorization: Bearer <token>` válido (`no_autorizado`), o el código no coincidió (`codigo_incorrecto`) |
+| `401`  | Una ruta con sesión sin `Authorization: Bearer <token>` válido (`no_autorizado`), o el código no coincidió (`codigo_incorrecto`, con `intentosRestantes`) |
 | `403`  | Turnstile rechazó el token (o no llegó y es obligatorio) |
 | `404`  | `/account/orders/:id` con un pedido que no existe o no es de esa cuenta (`pedido_no_encontrado`). `/account/login` nunca responde 404 |
 | `409`  | `/account/email/verify` con un correo que ya es de otra cuenta (`correo_en_uso`) |
 | `410`  | El código ya no existe o venció (`codigo_no_encontrado` / `codigo_vencido`) |
-| `429`  | Demasiadas peticiones desde la misma IP o para el mismo correo, o demasiados intentos fallidos del código (`intentos_agotados`) |
+| `429`  | Demasiadas peticiones desde la misma IP o para el mismo correo, demasiados intentos fallidos del código (`intentos_agotados`), o tope diario de códigos (`limite_diario`, con `alcance`: `correo` o `general`, y `disponibleDesde`) |
 | `502`  | No se pudo enviar el código por correo |
 
 ---
