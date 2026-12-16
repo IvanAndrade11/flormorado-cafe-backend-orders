@@ -41,7 +41,15 @@ adminCustomers.get("/:id", async (c) => {
   const detail = await getCustomerDetail(c.env, id);
   if (!detail) return c.json({ error: "cliente_no_encontrado" }, 404);
 
-  return c.json({ cliente: detail.customer, historial: detail.history });
+  // `celulares`, `correos` y `cuentas` llegaron con FMC-0053; un panel anterior
+  // solo lee `cliente` e `historial`.
+  return c.json({
+    cliente: detail.customer,
+    historial: detail.history,
+    celulares: detail.phones,
+    correos: detail.emails,
+    cuentas: detail.accounts,
+  });
 });
 
 adminCustomers.patch("/:id/opt-out", async (c) => {
@@ -71,5 +79,6 @@ adminCustomers.patch("/:id/suppress", async (c) => {
     yaEstaba: outcome.code === "ya_suprimido",
     mensajesBorrados:
       outcome.code === "suprimido" ? outcome.mensajesBorrados : 0,
+    cuentasCerradas: outcome.code === "suprimido" ? outcome.cuentasCerradas : 0,
   });
 });

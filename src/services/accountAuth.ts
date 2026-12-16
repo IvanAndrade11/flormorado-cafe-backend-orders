@@ -24,13 +24,30 @@ export interface IssuedCode {
 }
 
 /**
- * Manda un código nuevo e invalida cualquiera anterior para el mismo correo:
+ * Para quién es un código: el de ingreso se busca por el correo al que llegó,
+ * porque la cuenta de un correo nuevo todavía no existe; el de cambio de
+ * correo, por la cuenta que lo pidió, que lleva sesión iniciada.
+ */
+export type CodeTarget =
+  | { purpose: "ingreso"; email: string }
+  | { purpose: "cambio_correo"; accountId: number };
+
+const targetFilter = (target: CodeTarget) =>
+  target.purpose === "ingreso"
+    ? { sql: "purpose = 'ingreso' AND email = ?1", value: target.email }
+    : {
+        sql: "purpose = 'cambio_correo' AND account_id = ?1",
+        value: target.accountId,
+      };
+
+/**
+ * Manda un código nuevo e invalida cualquiera anterior para el mismo destino:
  * así nunca hay dos códigos "vigentes" a la vez, y verificar no tiene que
  * adivinar cuál de varios intentos es el correcto.
  */
 export const issueLoginCode = async (
   env: Env,
-  customerId: number,
+  target: CodeTarget,
   email: string,
   now: Date,
 ): Promise<IssuedCode> => {
@@ -38,17 +55,20 @@ export const issueLoginCode = async (
   const codeHash = await sha256Hex(code);
   const timestamp = now.toISOString();
   const expiresAt = new Date(now.getTime() + CODE_TTL_MS).toISOString();
+  const filter = targetFilter(target);
+  const accountId =
+    target.purpose === "cambio_correo" ? target.accountId : null;
 
   await env.DB.batch([
     env.DB.prepare(
-      `UPDATE customer_login_codes SET consumed_at = ?2
-       WHERE email = ?1 AND consumed_at IS NULL`,
-    ).bind(email, timestamp),
+      `UPDATE account_login_codes SET consumed_at = ?2
+       WHERE ${filter.sql} AND consumed_at IS NULL`,
+    ).bind(filter.value, timestamp),
     env.DB.prepare(
-      `INSERT INTO customer_login_codes
-         (customer_id, email, code_hash, attempt_count, expires_at, created_at)
-       VALUES (?1,?2,?3,0,?4,?5)`,
-    ).bind(customerId, email, codeHash, expiresAt, timestamp),
+      `INSERT INTO account_login_codes
+         (purpose, account_id, email, code_hash, attempt_count, expires_at, created_at)
+       VALUES (?1,?2,?3,?4,0,?5,?6)`,
+    ).bind(target.purpose, accountId, email, codeHash, expiresAt, timestamp),
   ]);
 
   return { code };
@@ -61,26 +81,28 @@ export type VerifyCodeFailure =
   | { code: "codigo_incorrecto" };
 
 /**
- * Solo existe un código vigente por correo (`issueLoginCode` invalida el
+ * Solo existe un código vigente por destino (`issueLoginCode` invalida el
  * anterior al emitir uno nuevo), así que no hay que decidir cuál de varios
- * intentos pendientes verificar.
+ * intentos pendientes verificar. Devuelve el correo al que llegó el código,
+ * que en un cambio de correo es el correo nuevo.
  */
 export const verifyLoginCode = async (
   env: Env,
-  email: string,
+  target: CodeTarget,
   submitted: string,
   now: Date,
-): Promise<{ customerId: number } | VerifyCodeFailure> => {
+): Promise<{ email: string } | VerifyCodeFailure> => {
+  const filter = targetFilter(target);
   const pending = await env.DB.prepare(
-    `SELECT id, customer_id, code_hash, attempt_count, expires_at
-     FROM customer_login_codes
-     WHERE email = ?1 AND consumed_at IS NULL
+    `SELECT id, email, code_hash, attempt_count, expires_at
+     FROM account_login_codes
+     WHERE ${filter.sql} AND consumed_at IS NULL
      ORDER BY created_at DESC LIMIT 1`,
   )
-    .bind(email)
+    .bind(filter.value)
     .first<{
       id: number;
-      customer_id: number;
+      email: string;
       code_hash: string;
       attempt_count: number;
       expires_at: string;
@@ -97,7 +119,7 @@ export const verifyLoginCode = async (
   const submittedHash = await sha256Hex(submitted);
   if (submittedHash !== pending.code_hash) {
     await env.DB.prepare(
-      "UPDATE customer_login_codes SET attempt_count = attempt_count + 1 WHERE id = ?1",
+      "UPDATE account_login_codes SET attempt_count = attempt_count + 1 WHERE id = ?1",
     )
       .bind(pending.id)
       .run();
@@ -105,12 +127,12 @@ export const verifyLoginCode = async (
   }
 
   await env.DB.prepare(
-    "UPDATE customer_login_codes SET consumed_at = ?2 WHERE id = ?1",
+    "UPDATE account_login_codes SET consumed_at = ?2 WHERE id = ?1",
   )
     .bind(pending.id, now.toISOString())
     .run();
 
-  return { customerId: pending.customer_id };
+  return { email: pending.email };
 };
 
 export interface SessionPayload {
@@ -148,19 +170,19 @@ const importHmacKey = (secret: string) =>
 /**
  * Token de sesión mínimo (cuerpo.firma, no un JWT de la especificación —no lo
  * lee nadie más), firmado con HMAC vía Web Crypto, sin librerías nuevas. `sv`
- * es `session_version` de `customers`: compararlo contra la fila en cada
+ * es `session_version` de `accounts`: compararlo contra la fila en cada
  * petición es lo que permite invalidar todos los tokens de una cuenta a la
  * vez ("cerrar sesión en todos los dispositivos"), algo que la firma por sí
  * sola no puede hacer.
  */
 export const signSessionToken = async (
   env: Env,
-  customerId: number,
+  accountId: number,
   sessionVersion: number,
   now: Date,
 ): Promise<string> => {
   const payload: SessionPayload = {
-    sub: customerId,
+    sub: accountId,
     sv: sessionVersion,
     exp: Math.floor(now.getTime() / 1000) + SESSION_TTL_DAYS * 24 * 60 * 60,
   };

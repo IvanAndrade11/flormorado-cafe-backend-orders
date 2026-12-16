@@ -28,12 +28,19 @@ export interface ListCustomersArgs {
 }
 
 // `q` busca por lo que se usa para ubicar a un cliente: nombre completo,
-// celular, correo o documento.
+// documento, y cualquier celular o correo que haya usado, no solo el último
+// (FMC-0053), incluidos los correos de sus cuentas.
 const CUSTOMER_FILTERS = `(?1 IS NULL
     OR customers.phone LIKE ?1
     OR customers.email LIKE ?1
     OR customers.document_number LIKE ?1
-    OR (customers.name || ' ' || customers.surname) LIKE ?1)
+    OR (customers.name || ' ' || customers.surname) LIKE ?1
+    OR EXISTS (SELECT 1 FROM orders o
+                WHERE o.customer_id = customers.id
+                  AND (o.phone LIKE ?1 OR o.email LIKE ?1))
+    OR EXISTS (SELECT 1 FROM orders o
+                JOIN account_emails ae ON ae.account_id = o.account_id
+                WHERE o.customer_id = customers.id AND ae.email LIKE ?1))
   AND (?2 IS NULL OR customers.whatsapp_marketing = ?2)`;
 
 // `pedidos` y `total_comprado` se calculan aquí, nunca se guardan en
@@ -81,6 +88,89 @@ export interface CustomerOrderRow {
   terms_version: string | null;
 }
 
+/** Un celular o un correo que la ficha usó en sus pedidos, con cuándo y cuánto. */
+export interface UsedContact {
+  valor: string;
+  pedidos: number;
+  primera_vez: string;
+  ultima_vez: string;
+}
+
+export interface LinkedAccountEmail {
+  email: string;
+  verified_at: string;
+  replaced_at: string | null;
+}
+
+/** Una cuenta que hizo pedidos de esta ficha, con sus correos anteriores. */
+export interface LinkedAccount {
+  id: number;
+  email: string;
+  created_at: string;
+  suppressed_at: string | null;
+  pedidos: number;
+  correos_anteriores: LinkedAccountEmail[];
+}
+
+// Derivados de `orders`, como `pedidos` y `total_comprado`: la ficha solo
+// guarda el último celular y el último correo.
+const usedContacts = async (
+  env: Env,
+  id: number,
+  column: "phone" | "lower(email)",
+): Promise<UsedContact[]> => {
+  const rows = await env.DB.prepare(
+    `SELECT ${column} AS valor, COUNT(*) AS pedidos,
+            MIN(created_at) AS primera_vez, MAX(created_at) AS ultima_vez
+     FROM orders WHERE customer_id = ?1
+     GROUP BY ${column}
+     ORDER BY ultima_vez DESC`,
+  )
+    .bind(id)
+    .all<UsedContact>();
+
+  return rows.results;
+};
+
+const linkedAccounts = async (
+  env: Env,
+  id: number,
+): Promise<LinkedAccount[]> => {
+  const accounts = await env.DB.prepare(
+    `SELECT accounts.id, accounts.email, accounts.created_at,
+            accounts.suppressed_at, COUNT(orders.id) AS pedidos
+     FROM accounts
+     JOIN orders ON orders.account_id = accounts.id
+     WHERE orders.customer_id = ?1
+     GROUP BY accounts.id
+     ORDER BY accounts.created_at`,
+  )
+    .bind(id)
+    .all<Omit<LinkedAccount, "correos_anteriores">>();
+
+  if (accounts.results.length === 0) return [];
+
+  const previous = await env.DB.prepare(
+    `SELECT account_id, email, verified_at, replaced_at FROM account_emails
+     WHERE replaced_at IS NOT NULL
+       AND account_id IN (SELECT value FROM json_each(?1))
+     ORDER BY verified_at`,
+  )
+    .bind(JSON.stringify(accounts.results.map((a) => a.id)))
+    .all<LinkedAccountEmail & { account_id: number }>();
+
+  return accounts.results.map((account) => ({
+    ...account,
+    correos_anteriores: previous.results
+      .filter((row) => row.account_id === account.id)
+      .map(({ email, verified_at, replaced_at }) => ({
+        email,
+        verified_at,
+        replaced_at,
+      })),
+  }));
+};
+
 /**
  * El historial trae, por cada pedido, lo que el cliente respondió en la casilla
  * de novedades y qué versión del texto vio: esa es la prueba del consentimiento
@@ -112,7 +202,25 @@ export const getCustomerDetail = async (env: Env, id: number) => {
     .bind(id)
     .all<CustomerOrderRow>();
 
-  return { customer, history: history.results };
+  // Una ficha suprimida no vuelve a mostrar en el panel los datos que se
+  // suprimieron, aunque sus pedidos los conserven por el deber contable.
+  if (customer.suppressed_at) {
+    return {
+      customer,
+      history: history.results,
+      phones: [],
+      emails: [],
+      accounts: [],
+    };
+  }
+
+  const [phones, emails, accounts] = await Promise.all([
+    usedContacts(env, id, "phone"),
+    usedContacts(env, id, "lower(email)"),
+    linkedAccounts(env, id),
+  ]);
+
+  return { customer, history: history.results, phones, emails, accounts };
 };
 
 /** Lo que queda en una ficha suprimida: no es un dato, es la marca de que ahí hubo uno. */
@@ -121,7 +229,7 @@ const SUPRIMIDO = "(suprimido)";
 export type SuppressOutcome =
   | { code: "cliente_no_encontrado" }
   | { code: "ya_suprimido" }
-  | { code: "suprimido"; mensajesBorrados: number };
+  | { code: "suprimido"; mensajesBorrados: number; cuentasCerradas: number };
 
 /**
  * Supresión del artículo 8 de la Ley 1581. No borra todo, y eso es deliberado:
@@ -129,6 +237,11 @@ export type SuppressOutcome =
  * hay un deber legal de conservar. Se anonimiza la ficha, se borran los
  * mensajes de contacto —donde no existe ese deber— y queda la constancia de
  * que la solicitud se atendió. Ver `migrations/0009`.
+ *
+ * Desde FMC-0053 también se anonimizan las cuentas que hicieron pedidos de la
+ * ficha: la cuenta es un dato personal más (su correo y su historial), y una
+ * sesión abierta seguiría mostrando pedidos de una persona que pidió ser
+ * olvidada.
  */
 export const suppressCustomer = async (
   env: Env,
@@ -146,13 +259,39 @@ export const suppressCustomer = async (
   // en que se atendió la solicitud, no la del último clic en el botón.
   if (customer.suppressed_at) return { code: "ya_suprimido" };
 
+  const accountRows = await env.DB.prepare(
+    `SELECT DISTINCT account_id AS id FROM orders
+     WHERE customer_id = ?1 AND account_id IS NOT NULL`,
+  )
+    .bind(id)
+    .all<{ id: number }>();
+  const accountIds = JSON.stringify(accountRows.results.map((row) => row.id));
+
+  // Todos los correos de la persona: el de la ficha, los de sus pedidos y los
+  // de sus cuentas, vigentes o anteriores. Sus mensajes de contacto se borran.
+  const emailRows = await env.DB.prepare(
+    `SELECT lower(email) AS email FROM orders WHERE customer_id = ?1
+     UNION SELECT email FROM account_emails
+      WHERE account_id IN (SELECT value FROM json_each(?2))`,
+  )
+    .bind(id, accountIds)
+    .all<{ email: string }>();
+  const emails = JSON.stringify([
+    customer.email.toLowerCase(),
+    ...emailRows.results.map((row) => row.email),
+  ]);
+
   const timestamp = now.toISOString();
-  const [, mensajes] = await env.DB.batch([
+  // El documento y el celular quedan en un centinela propio de la ficha: así
+  // no chocan con la llave única, y si esa persona vuelve a comprar el upsert
+  // le crea una ficha nueva. Compra nueva, autorización nueva. Los códigos se
+  // descartan antes de anonimizar la cuenta, mientras su correo aún se puede
+  // leer.
+  const [, , , closed, messages] = await env.DB.batch([
     env.DB.prepare(
       `UPDATE customers
-          SET name = ?2, surname = ?2, email = ?2,
-              document_type = ?2, document_number = ?2, city = ?2,
-              phone = ?3,
+          SET name = ?2, surname = ?2, email = ?2, city = ?2,
+              document_type = ?2, document_number = ?3, phone = ?3,
               whatsapp_marketing = 0,
               marketing_updated_at = CASE
                 WHEN whatsapp_marketing = 1 THEN ?4
@@ -162,12 +301,36 @@ export const suppressCustomer = async (
               updated_at = ?4
         WHERE id = ?1`,
     ).bind(id, SUPRIMIDO, `suprimido-${id}`, timestamp),
-    env.DB.prepare("DELETE FROM contact_messages WHERE email = ?1").bind(
-      customer.email,
-    ),
+    env.DB.prepare(
+      `UPDATE account_login_codes SET consumed_at = ?2
+        WHERE consumed_at IS NULL
+          AND (account_id IN (SELECT value FROM json_each(?1))
+               OR email IN (SELECT email FROM accounts
+                             WHERE id IN (SELECT value FROM json_each(?1))))`,
+    ).bind(accountIds, timestamp),
+    env.DB.prepare(
+      `DELETE FROM account_emails
+        WHERE account_id IN (SELECT value FROM json_each(?1))`,
+    ).bind(accountIds),
+    env.DB.prepare(
+      `UPDATE accounts
+          SET email = 'suprimido-' || id,
+              session_version = session_version + 1,
+              suppressed_at = ?2,
+              updated_at = ?2
+        WHERE id IN (SELECT value FROM json_each(?1)) AND suppressed_at IS NULL`,
+    ).bind(accountIds, timestamp),
+    env.DB.prepare(
+      `DELETE FROM contact_messages
+        WHERE lower(email) IN (SELECT value FROM json_each(?1))`,
+    ).bind(emails),
   ]);
 
-  return { code: "suprimido", mensajesBorrados: mensajes.meta.changes };
+  return {
+    code: "suprimido",
+    mensajesBorrados: messages.meta.changes,
+    cuentasCerradas: closed.meta.changes,
+  };
 };
 
 /** Revocación exigida por la Ley 1581: en cualquier momento, no solo en el próximo pedido. */
@@ -185,205 +348,4 @@ export const optOutCustomer = async (
     .run();
 
   return result.meta.changes > 0;
-};
-
-// --- Cuentas de cliente (FMC-0048) -----------------------------------------
-
-export interface AccountCustomer {
-  id: number;
-  phone: string;
-  email: string;
-  // Las trae el último pedido (o quedan vacías si todavía no ha comprado):
-  // se exponen para precargar el checkout, nunca para probar identidad.
-  name: string;
-  surname: string;
-  city: string;
-  email_verified_at: string | null;
-  session_version: number;
-}
-
-const ACCOUNT_CUSTOMER_COLUMNS =
-  "id, phone, email, name, surname, city, email_verified_at, session_version";
-
-/**
- * Encuentra al cliente por celular o crea una ficha nueva si nunca ha
- * comprado. Los datos que solo trae un pedido (nombre, documento, ciudad)
- * quedan vacíos hasta entonces -- el mismo upsert de `persistOrder` los
- * sobrescribe sin condición, así que una ficha creada aquí se completa sola
- * en cuanto la persona compra por primera vez.
- */
-export const findOrCreateCustomerByPhone = async (
-  env: Env,
-  phone: string,
-  email: string,
-  now: Date,
-): Promise<AccountCustomer> => {
-  const existing = await env.DB.prepare(
-    `SELECT ${ACCOUNT_CUSTOMER_COLUMNS} FROM customers WHERE phone = ?1`,
-  )
-    .bind(phone)
-    .first<AccountCustomer>();
-
-  if (existing) return existing;
-
-  const timestamp = now.toISOString();
-  const inserted = await env.DB.prepare(
-    `INSERT INTO customers (
-       phone, name, surname, email, document_type, document_number, city,
-       whatsapp_marketing, marketing_updated_at, created_at, updated_at
-     ) VALUES (?1,'','',?2,'','','',0,?3,?3,?3)`,
-  )
-    .bind(phone, email, timestamp)
-    .run();
-
-  return {
-    id: inserted.meta.last_row_id,
-    phone,
-    email,
-    name: "",
-    surname: "",
-    city: "",
-    email_verified_at: null,
-    session_version: 0,
-  };
-};
-
-export const getAccountCustomerById = async (
-  env: Env,
-  id: number,
-): Promise<AccountCustomer | null> => {
-  const row = await env.DB.prepare(
-    `SELECT ${ACCOUNT_CUSTOMER_COLUMNS} FROM customers WHERE id = ?1`,
-  )
-    .bind(id)
-    .first<AccountCustomer>();
-
-  return row ?? null;
-};
-
-/** A lo sumo una fila: el índice único parcial de la 0011 lo garantiza. */
-export const findVerifiedCustomerByEmail = async (
-  env: Env,
-  email: string,
-): Promise<AccountCustomer | null> => {
-  const row = await env.DB.prepare(
-    `SELECT ${ACCOUNT_CUSTOMER_COLUMNS} FROM customers
-     WHERE email = ?1 AND email_verified_at IS NOT NULL`,
-  )
-    .bind(email)
-    .first<AccountCustomer>();
-
-  return row ?? null;
-};
-
-/** True si ese correo ya es la identidad verificada de OTRA cuenta. */
-export const emailVerifiedByAnotherCustomer = async (
-  env: Env,
-  email: string,
-  excludingCustomerId: number,
-): Promise<boolean> => {
-  const row = await env.DB.prepare(
-    `SELECT id FROM customers
-     WHERE email = ?1 AND email_verified_at IS NOT NULL AND id != ?2`,
-  )
-    .bind(email, excludingCustomerId)
-    .first();
-
-  return row !== null;
-};
-
-/**
- * Confirma el correo de la cuenta. Sobrescribe `customers.email` a propósito
- * -- la misma regla que ya sigue cada pedido ("el dato más reciente manda"),
- * aplicada aquí a la identidad de la cuenta en vez de al contacto de un pedido.
- */
-export const markEmailVerified = async (
-  env: Env,
-  customerId: number,
-  email: string,
-  now: Date,
-) =>
-  env.DB.prepare(
-    `UPDATE customers SET email = ?2, email_verified_at = ?3, updated_at = ?3
-     WHERE id = ?1`,
-  )
-    .bind(customerId, email, now.toISOString())
-    .run();
-
-export interface AccountOrderRow {
-  id: string;
-  created_at: string;
-  status: string;
-  payment_method: string;
-  total: number;
-}
-
-/** Historial para la cuenta -- deliberadamente menos campos que el del panel admin, que no debe exponerse al cliente. */
-export const listCustomerOrders = async (
-  env: Env,
-  customerId: number,
-): Promise<AccountOrderRow[]> => {
-  const rows = await env.DB.prepare(
-    `SELECT id, created_at, status, payment_method, total
-     FROM orders WHERE customer_id = ?1 ORDER BY created_at DESC`,
-  )
-    .bind(customerId)
-    .all<AccountOrderRow>();
-
-  return rows.results;
-};
-
-export interface AccountOrderItem {
-  product_id: string;
-  name: string;
-  brand: string | null;
-  grinding: string | null;
-  size: string | null;
-  unit_price: number;
-  quantity: number;
-}
-
-export interface AccountOrderDetail {
-  id: string;
-  created_at: string;
-  status: string;
-  payment_method: string;
-  subtotal: number;
-  shipping: number;
-  total: number;
-  city: string;
-  neighborhood: string;
-  address: string;
-  additional_info: string | null;
-  items: AccountOrderItem[];
-}
-
-/**
- * `id = ?1 AND customer_id = ?2` en la misma consulta: un cliente no puede ver
- * el pedido de otro ni probando ids ajenos, y sin una segunda consulta para
- * comprobar el dueño.
- */
-export const getCustomerOrderDetail = async (
-  env: Env,
-  customerId: number,
-  orderId: string,
-): Promise<AccountOrderDetail | null> => {
-  const order = await env.DB.prepare(
-    `SELECT id, created_at, status, payment_method, subtotal, shipping, total,
-            city, neighborhood, address, additional_info
-     FROM orders WHERE id = ?1 AND customer_id = ?2`,
-  )
-    .bind(orderId, customerId)
-    .first<Omit<AccountOrderDetail, "items">>();
-
-  if (!order) return null;
-
-  const items = await env.DB.prepare(
-    `SELECT product_id, name, brand, grinding, size, unit_price, quantity
-     FROM order_items WHERE order_id = ?1 ORDER BY id`,
-  )
-    .bind(orderId)
-    .all<AccountOrderItem>();
-
-  return { ...order, items: items.results };
 };

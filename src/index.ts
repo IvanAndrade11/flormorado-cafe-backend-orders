@@ -7,6 +7,7 @@ import { adminAuth } from "@/middleware/adminAuth";
 import { rateLimitByIp } from "@/middleware/rateLimit";
 import {
   account,
+  adminAccounts,
   adminContactMessages,
   adminCustomers,
   adminOrders,
@@ -30,14 +31,15 @@ const parseAllowedOrigins = (env: Env): string[] =>
 
 // Solo la tienda puede llamar a estos endpoints desde un navegador. `/health`
 // queda abierto a propósito: no expone datos y sirve para verificar el
-// servicio desde cualquier parte.
+// servicio desde cualquier parte. `Authorization` es el token opcional de la
+// cuenta con que el checkout liga el pedido a la sesión (FMC-0053).
 const storeCors = cors({
   origin: (origin, c) => {
     const allowed = parseAllowedOrigins(c.env as Env);
     return allowed.includes(origin) ? origin : null;
   },
   allowMethods: ["POST", "OPTIONS"],
-  allowHeaders: ["Content-Type", "X-Turnstile-Token"],
+  allowHeaders: ["Content-Type", "X-Turnstile-Token", "Authorization"],
   maxAge: 86400,
 });
 
@@ -116,6 +118,7 @@ app.route("/contact", contact);
 app.route("/admin/orders", adminOrders);
 app.route("/admin/customers", adminCustomers);
 app.route("/admin/contact-messages", adminContactMessages);
+app.route("/admin/accounts", adminAccounts);
 app.route("/account", account);
 
 // Sin esto, un error no controlado devuelve el texto por defecto de Hono. Se
