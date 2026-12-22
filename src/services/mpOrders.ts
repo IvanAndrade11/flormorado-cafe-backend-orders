@@ -28,8 +28,14 @@ import {
   type CheckPlan,
 } from "@/services/mpSchedule";
 import { deliverOutbox, OUTBOX_INSERT } from "@/services/outbox";
+import {
+  anomalyAlertStatements,
+  hasOpenChangeAlert,
+  openOrphanPaymentAlert,
+} from "@/services/paymentAlerts";
 import type { Env } from "@/types/env";
 import {
+  CRITICAL_ANOMALIES,
   CANCELLED,
   isPaidMpPayment,
   MP_ORDER_CLOSED,
@@ -702,7 +708,7 @@ const recordConflict = (
   const retry = iso(planRetry(conflicts, now.getTime()).at);
   const anomaly =
     conflicts >= CONFLICTS_FOR_ANOMALY ? "respuesta_cambiante" : null;
-  return env.DB.prepare(
+  const update = env.DB.prepare(
     `UPDATE orders
         SET mp_failures = mp_failures + 1, mp_conflicts = ?3,
             mp_seen_fingerprint = ?4,
@@ -710,32 +716,35 @@ const recordConflict = (
             mp_anomaly_at = CASE WHEN ?6 IS NOT NULL AND mp_anomaly IS NOT ?6 THEN ?7 ELSE mp_anomaly_at END,
             mp_anomaly = COALESCE(?6, mp_anomaly)
       WHERE id = ?1 AND mp_state_stamp IS ?2`,
-  )
-    .bind(
-      order.id,
-      order.mp_state_stamp,
-      conflicts,
-      parsed.fingerprint,
-      retry,
-      anomaly,
-      now.toISOString(),
-    )
-    .run();
+  ).bind(
+    order.id,
+    order.mp_state_stamp,
+    conflicts,
+    parsed.fingerprint,
+    retry,
+    anomaly,
+    now.toISOString(),
+  );
+  return env.DB.batch([
+    update,
+    ...(anomaly ? anomalyAlertStatements(env, order.id, anomaly, now) : []),
+  ]);
 };
 
 /** Un monto ilegible o con centavos: no se aplica nada y una persona mira. */
 const recordInvalidAmount = (env: Env, order: MpOrderRow, now: Date) => {
   const retry = iso(planRetry(order.mp_failures + 1, now.getTime()).at);
-  return env.DB.prepare(
-    `UPDATE orders
-        SET mp_failures = mp_failures + 1,
-            mp_next_check_at = ?3, mp_check_kind = 'incierto',
-            mp_anomaly_at = CASE WHEN mp_anomaly IS 'monto_invalido' THEN mp_anomaly_at ELSE ?4 END,
-            mp_anomaly = 'monto_invalido'
-      WHERE id = ?1 AND mp_state_stamp IS ?2`,
-  )
-    .bind(order.id, order.mp_state_stamp, retry, now.toISOString())
-    .run();
+  return env.DB.batch([
+    env.DB.prepare(
+      `UPDATE orders
+          SET mp_failures = mp_failures + 1,
+              mp_next_check_at = ?3, mp_check_kind = 'incierto',
+              mp_anomaly_at = CASE WHEN mp_anomaly IS 'monto_invalido' THEN mp_anomaly_at ELSE ?4 END,
+              mp_anomaly = 'monto_invalido'
+        WHERE id = ?1 AND mp_state_stamp IS ?2`,
+    ).bind(order.id, order.mp_state_stamp, retry, now.toISOString()),
+    ...anomalyAlertStatements(env, order.id, "monto_invalido", now),
+  ]);
 };
 
 // --- Decisiones a partir de una respuesta confiable --------------------------
@@ -830,14 +839,19 @@ const confirmUnchanged = async (
   const inProgressSince = verdict.inProgress
     ? (order.mp_in_progress_since ?? now.toISOString())
     : null;
+  // En un pedido cerrado, una incidencia que una persona ya revisó no lo deja
+  // consultándose para siempre: sigue solo su vigilancia.
+  const active = order.status === "nuevo" && !order.paid_at;
+  const unreviewed =
+    anomaly !== null && (active || (await hasOpenChangeAlert(env, order.id)));
   const plan = planNextCheck({
     createdAt: order.created_at,
-    active: order.status === "nuevo" && !order.paid_at,
+    active,
     hasMpOrder: true,
     inProgress: verdict.inProgress,
     mpClosed: verdict.closed,
     inProgressSince: inProgressSince ? Date.parse(inProgressSince) : null,
-    anomaly: anomaly !== null,
+    anomaly: unreviewed,
     now: time,
   });
   const audit = auditAfter(order, plan, false, now);
@@ -919,6 +933,8 @@ const confirmUnchanged = async (
  *     con reembolso adeudado, y el negocio recibe un aviso.
  *   · Recalcula cada reembolso desde sus movimientos y deja la próxima
  *     revisión del pedido, de sus reembolsos y de su vigilancia.
+ *   · Si algo cambió en un pedido ya cerrado, abre una alerta para que lo mire
+ *     una persona: el estado del pedido no retrocede solo.
  */
 const applyFresh = async (
   env: Env,
@@ -1205,6 +1221,10 @@ const applyFresh = async (
     );
   }
 
+  if (anomaly) {
+    statements.push(...anomalyAlertStatements(env, order.id, anomaly, now));
+  }
+
   const results = await env.DB.batch(statements);
   if (results[0].meta.changes !== 1) {
     // Otra vía escribió primero; su calendario y sus datos mandan.
@@ -1241,7 +1261,10 @@ const applyFresh = async (
   return outcome(order, {
     state,
     confirmed,
-    queued: confirmed || refunds.opens.length > 0,
+    queued:
+      confirmed ||
+      refunds.opens.length > 0 ||
+      (anomaly !== null && CRITICAL_ANOMALIES.includes(anomaly)),
     reached: true,
     trusted: true,
     inProgress: verdict.inProgress || mismatch,
@@ -1445,6 +1468,19 @@ export const closeCancelledMpOrder = async (env: Env, orderId: string) => {
 };
 
 /**
+ * Va a mirar a Mercado Pago un reembolso que el negocio acaba de declarar. Si
+ * no alcanza o falla, el cron lo retoma: el movimiento lo dejó vencido.
+ */
+export const verifyDeclaredRefund = async (env: Env, orderId: string) => {
+  const order = await findMpOrder(env, orderId);
+  if (!order) return;
+
+  const now = new Date();
+  const sync = await syncOrderPayment(env, order, "pasarela", now);
+  await finishSync(env, order, sync, now);
+};
+
+/**
  * Lo que sigue a una consulta fuera del cron: cerrar la orden si ya no debe
  * cobrar y enviar lo que haya quedado en el outbox.
  */
@@ -1519,8 +1555,22 @@ export const handlePaymentNotice = async (env: Env, paymentId: string) => {
   const order = await findMpOrder(env, reference);
   if (!order) return;
   if (!order.mp_order_id) {
-    // Llegó dinero para un pedido que nunca mostró su enlace: no debería pasar.
+    // Llegó dinero para un pedido que nunca mostró su enlace: no debería pasar,
+    // y nada más lo va a mirar.
+    const { status, status_detail, transaction_amount } = result.data;
     console.error("pago_mp_sin_orden", { orderId: order.id, paymentId });
+    if (isPaidMpPayment(status, status_detail)) {
+      const amount = parsePesos(transaction_amount);
+      await openOrphanPaymentAlert(
+        env,
+        {
+          id: paymentId,
+          orderId: order.id,
+          amount: amount.ok ? amount.value : null,
+        },
+        new Date(),
+      );
+    }
     return;
   }
 

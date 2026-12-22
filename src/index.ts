@@ -8,6 +8,7 @@ import { rateLimitByIp } from "@/middleware/rateLimit";
 import {
   account,
   adminAccounts,
+  adminAlerts,
   adminContactMessages,
   adminCustomers,
   adminOrders,
@@ -18,6 +19,7 @@ import {
 } from "@/routes";
 import { sendFailureAlerts } from "@/services/alerts";
 import { sendPendingDigest } from "@/services/digest";
+import { checkPaymentsCron } from "@/services/paymentAlerts";
 import { runPaymentsCron } from "@/services/paymentsCron";
 import type { Env } from "@/types/env";
 
@@ -50,14 +52,15 @@ const storeCors = cors({
 });
 
 // El panel vive en el mismo origen que la tienda (una ruta más del SPA), así
-// que reutiliza ALLOWED_ORIGINS. A diferencia de storeCors necesita GET y
-// PATCH, y el header Authorization para la clave del panel.
+// que reutiliza ALLOWED_ORIGINS. A diferencia de storeCors necesita PATCH, y el
+// header Authorization es la clave del panel. POST es solo para registrar un
+// movimiento de reembolso (FMC-0049).
 const adminCors = cors({
   origin: (origin, c) => {
     const allowed = parseAllowedOrigins(c.env as Env);
     return allowed.includes(origin) ? origin : null;
   },
-  allowMethods: ["GET", "PATCH", "OPTIONS"],
+  allowMethods: ["GET", "POST", "PATCH", "OPTIONS"],
   allowHeaders: ["Content-Type", "Authorization"],
   maxAge: 86400,
 });
@@ -129,6 +132,7 @@ app.route("/admin/orders", adminOrders);
 app.route("/admin/customers", adminCustomers);
 app.route("/admin/contact-messages", adminContactMessages);
 app.route("/admin/accounts", adminAccounts);
+app.route("/admin/alerts", adminAlerts);
 app.route("/account", account);
 app.route("/webhooks", webhooks);
 
@@ -168,5 +172,7 @@ export default {
 
     ctx.waitUntil(sendPendingDigest(env));
     ctx.waitUntil(sendFailureAlerts(env));
+    // El cron de pagos no puede avisar de que él mismo se detuvo.
+    ctx.waitUntil(checkPaymentsCron(env));
   },
 } satisfies ExportedHandler<Env>;

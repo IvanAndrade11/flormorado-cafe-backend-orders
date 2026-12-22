@@ -7,6 +7,7 @@ import {
   refundStatements,
 } from "@/services/mpRefunds";
 import { closingTime, nextAudit } from "@/services/mpSchedule";
+import { listOrderAlerts } from "@/services/paymentAlerts";
 import type { Env } from "@/types/env";
 import {
   CANCELLED,
@@ -305,6 +306,8 @@ export interface OrderListItem {
   // Pagos de Mercado Pago con un reembolso sin cerrar (abierto, por verificar
   // o excedido), para marcarlos en la lista.
   refunds_pending: number;
+  // Alertas abiertas del pedido o de sus pagos.
+  alerts_open: number;
 }
 
 export interface ListOrdersArgs {
@@ -313,9 +316,20 @@ export interface ListOrdersArgs {
   q?: string;
   status?: string;
   // `abierto`, `por_verificar`, `resuelto` o `excedido`: pedidos con algún
-  // pago en esa situación de reembolso.
+  // pago en esa situación de reembolso. `pendiente` reúne los que siguen sin
+  // cerrar, sea cual sea su situación.
   refund?: string;
+  // Solo los pedidos con alguna alerta abierta.
+  withAlerts?: boolean;
 }
+
+// Los reembolsos que todavía piden algo del negocio.
+const REFUND_UNSETTLED = "('abierto', 'por_verificar', 'excedido')";
+
+// Las alertas abiertas de un pedido: también las de sus pagos, que llevan el
+// número del pedido en el detalle.
+const OPEN_ALERTS = `FROM alerts a
+  WHERE a.resolved_at IS NULL AND json_extract(a.detail, '$.pedido') = orders.id`;
 
 // `q` busca por número de pedido y también por los datos con los que un cliente
 // suele preguntar: documento, celular, correo o nombre completo.
@@ -327,7 +341,11 @@ const ORDER_FILTERS = `(?1 IS NULL
     OR (customer_name || ' ' || customer_surname) LIKE ?1)
   AND (?2 IS NULL OR status = ?2)
   AND (?3 IS NULL OR EXISTS (
-    SELECT 1 FROM mp_payments p WHERE p.order_id = orders.id AND p.refund_case = ?3))`;
+    SELECT 1 FROM mp_payments p
+     WHERE p.order_id = orders.id
+       AND (p.refund_case = ?3
+            OR (?3 = 'pendiente' AND p.refund_case IN ${REFUND_UNSETTLED}))))
+  AND (?4 = 0 OR EXISTS (SELECT 1 ${OPEN_ALERTS}))`;
 
 /**
  * `q` y `status` viajan siempre como parámetros, presentes o no: es más
@@ -341,6 +359,7 @@ export const listOrders = async (
   const q = args.q ? `%${args.q}%` : null;
   const status = args.status ?? null;
   const refund = args.refund ?? null;
+  const withAlerts = args.withAlerts ? 1 : 0;
 
   const [rows, countRow] = await Promise.all([
     env.DB.prepare(
@@ -348,16 +367,17 @@ export const listOrders = async (
               email_status,
               (SELECT COUNT(*) FROM mp_payments p
                 WHERE p.order_id = orders.id
-                  AND p.refund_case IN ('abierto', 'por_verificar', 'excedido')) AS refunds_pending
+                  AND p.refund_case IN ${REFUND_UNSETTLED}) AS refunds_pending,
+              (SELECT COUNT(*) ${OPEN_ALERTS}) AS alerts_open
        FROM orders
        WHERE ${ORDER_FILTERS}
        ORDER BY created_at DESC, id DESC
-       LIMIT ?4 OFFSET ?5`,
+       LIMIT ?5 OFFSET ?6`,
     )
-      .bind(q, status, refund, args.limit, args.offset)
+      .bind(q, status, refund, withAlerts, args.limit, args.offset)
       .all<OrderListItem>(),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM orders WHERE ${ORDER_FILTERS}`)
-      .bind(q, status, refund)
+      .bind(q, status, refund, withAlerts)
       .first<{ n: number }>(),
   ]);
 
@@ -398,7 +418,7 @@ export interface OrderRow {
   paid_at: string | null;
   // Conciliación (`FMC-0049`): cuándo respondió bien Mercado Pago por última
   // vez, qué toca revisar y cuándo, y si hay algo que una persona tiene que
-  // mirar. `mp_state_stamp` y las huellas son internas y el panel no las usa.
+  // mirar. Las huellas son internas y el panel no las usa.
   mp_last_successful_check_at: string | null;
   mp_failures: number;
   mp_in_progress_since: string | null;
@@ -408,6 +428,9 @@ export interface OrderRow {
   mp_check_kind: string | null;
   mp_audit_next_at: string | null;
   mp_audit_step: number;
+  // La versión del dinero: el panel la devuelve al registrar un movimiento de
+  // reembolso, para que no se decida sobre cifras que ya cambiaron.
+  mp_state_stamp: string | null;
 }
 
 export interface OrderItemRow {
@@ -438,7 +461,8 @@ export const getOrderDetail = async (env: Env, id: string) => {
 
   if (!order) return null;
 
-  const [items, history, mercadoPago] = await Promise.all([
+  const isMercadoPago = order.payment_method === "mercado_pago";
+  const [items, history, mercadoPago, alerts] = await Promise.all([
     env.DB.prepare("SELECT * FROM order_items WHERE order_id = ?1 ORDER BY id")
       .bind(id)
       .all<OrderItemRow>(),
@@ -448,9 +472,10 @@ export const getOrderDetail = async (env: Env, id: string) => {
       .bind(id)
       .all<OrderStatusHistoryRow>(),
     // Solo los pedidos de Mercado Pago tienen pagos que mostrar.
-    order.payment_method === "mercado_pago"
+    isMercadoPago
       ? getOrderPayments(env, id)
       : Promise.resolve({ payments: [], movements: [], refundHistory: [] }),
+    isMercadoPago ? listOrderAlerts(env, id) : Promise.resolve([]),
   ]);
 
   return {
@@ -460,6 +485,7 @@ export const getOrderDetail = async (env: Env, id: string) => {
     payments: mercadoPago.payments,
     refundMovements: mercadoPago.movements,
     refundHistory: mercadoPago.refundHistory,
+    alerts,
   };
 };
 

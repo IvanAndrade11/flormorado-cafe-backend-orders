@@ -1,12 +1,16 @@
 import { Hono } from "hono";
 
-import { orderStatusUpdateSchema } from "@/schemas/admin";
-import { closeCancelledMpOrder } from "@/services/mpOrders";
+import { orderStatusUpdateSchema, refundMovementSchema } from "@/schemas/admin";
+import {
+  closeCancelledMpOrder,
+  verifyDeclaredRefund,
+} from "@/services/mpOrders";
 import {
   getOrderDetail,
   listOrders,
   updateOrderStatus,
 } from "@/services/orders";
+import { registerRefundMovement } from "@/services/refundMovements";
 import type { Env } from "@/types/env";
 import { CANCELLED } from "@/utils/constants";
 
@@ -24,6 +28,7 @@ adminOrders.get("/", async (c) => {
   const q = c.req.query("q")?.trim() || undefined;
   const status = c.req.query("status")?.trim() || undefined;
   const refund = c.req.query("reembolso")?.trim() || undefined;
+  const withAlerts = c.req.query("alertas") === "1";
 
   const { orders, total } = await listOrders(c.env, {
     limit,
@@ -31,6 +36,7 @@ adminOrders.get("/", async (c) => {
     q,
     status,
     refund,
+    withAlerts,
   });
 
   return c.json({ pedidos: orders, total });
@@ -74,4 +80,52 @@ adminOrders.patch("/:id/status", async (c) => {
   }
 
   return c.json({ ok: true });
+});
+
+const NOT_FOUND = [
+  "pedido_no_encontrado",
+  "pago_no_encontrado",
+  "movimiento_no_encontrado",
+];
+
+// Un movimiento de reembolso, o la corrección de uno. Es un POST porque siempre
+// agrega una fila: un movimiento no se edita ni se borra.
+adminOrders.post("/:id/payments/:paymentId/movements", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = refundMovementSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "datos_invalidos" }, 400);
+  }
+
+  const orderId = c.req.param("id");
+  const result = await registerRefundMovement(
+    c.env,
+    orderId,
+    c.req.param("paymentId"),
+    parsed.data,
+    new Date(),
+  );
+
+  if ("code" in result) {
+    const { code, ...detail } = result;
+    return c.json(
+      { error: code, ...detail },
+      NOT_FOUND.includes(code) ? 404 : 409,
+    );
+  }
+
+  // El negocio dice que ya lo reembolsó en Mercado Pago: se va a mirar de una vez.
+  if (result.verificar) {
+    c.executionCtx.waitUntil(verifyDeclaredRefund(c.env, orderId));
+  }
+
+  return c.json(
+    {
+      ok: true,
+      movimiento: result.movimiento,
+      situacion: result.situacion,
+      saldo: result.saldo,
+    },
+    201,
+  );
 });

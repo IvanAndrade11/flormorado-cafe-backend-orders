@@ -271,7 +271,9 @@ export const stampGuard = (n: number) =>
 /**
  * Las instrucciones que escriben un plan de reembolsos, todas condicionadas a
  * la versión `stamp`. `verified` dice si este cambio salió de una consulta a
- * Mercado Pago: solo entonces se mueve `refund_verified_at`.
+ * Mercado Pago: solo entonces se mueve `refund_verified_at`. Un reembolso que se
+ * vuelve a abrir después de resuelto estrena motivo y fecha: el recordatorio
+ * cuenta desde ahí, no desde el anterior.
  */
 export const refundStatements = (
   env: Env,
@@ -312,8 +314,16 @@ export const refundStatements = (
             SET refund_status = ?2, refund_case = ?3,
                 refund_owed = ?4, refund_external = ?5, refund_condoned = ?6,
                 refund_declared_pending = ?7, refund_balance = ?8,
-                refund_reason = COALESCE(refund_reason, ?9),
-                refund_opened_at = COALESCE(refund_opened_at, ?10),
+                refund_reason = CASE
+                  WHEN ?9 IS NOT NULL
+                       AND (refund_reason IS NULL OR refund_case IS NULL
+                            OR refund_case IN ('resuelto', 'excedido')) THEN ?9
+                  ELSE refund_reason END,
+                refund_opened_at = CASE
+                  WHEN ?10 IS NOT NULL
+                       AND (refund_opened_at IS NULL OR refund_case IS NULL
+                            OR refund_case IN ('resuelto', 'excedido')) THEN ?10
+                  ELSE refund_opened_at END,
                 refund_updated_at = CASE WHEN ?11 = 1 THEN ?12 ELSE refund_updated_at END,
                 refund_next_check_at = ?13,
                 refund_verified_at = CASE WHEN ?14 = 1 THEN ?12 ELSE refund_verified_at END

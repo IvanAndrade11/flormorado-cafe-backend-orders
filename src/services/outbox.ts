@@ -1,5 +1,6 @@
 import { meterOf } from "@/services/cronBudget";
 import {
+  renderCriticalAlert,
   renderPaymentConfirmation,
   renderPaymentNotice,
   type RenderedEmail,
@@ -26,6 +27,8 @@ export const OUTBOX_KINDS = [
   "recordatorio_reembolso",
   // Al negocio, cuando un pago lleva más de 48 h en curso. `ref`: el pedido.
   "pago_atascado",
+  // Al negocio, cuando se abre una alerta crítica. `ref`: la alerta.
+  "alerta_critica",
 ] as const;
 
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
@@ -61,6 +64,7 @@ const render = (env: Env, row: ClaimedRow): Promise<RenderedEmail | null> => {
   if (row.kind === "confirmacion_pago") {
     return renderPaymentConfirmation(env, row.ref);
   }
+  if (row.kind === "alerta_critica") return renderCriticalAlert(env, row.ref);
   return renderPaymentNotice(env, row.kind, row.ref);
 };
 
@@ -73,7 +77,8 @@ export interface DeliveryOutcome {
 /**
  * Envía los correos pendientes que ya tocan, hasta `limit`. Cada fila se
  * reclama con un `UPDATE … RETURNING` condicional antes de enviarse, así que
- * dos ejecuciones simultáneas nunca toman la misma.
+ * dos ejecuciones simultáneas nunca toman la misma. Una alerta crítica pasa
+ * primero, por más correos que haya en fila.
  */
 export const deliverOutbox = async (
   env: Env,
@@ -91,7 +96,7 @@ export const deliverOutbox = async (
         SELECT id FROM outbox
          WHERE (status = 'pendiente' AND next_attempt_at <= ?1)
             OR (status = 'enviando' AND locked_until <= ?1)
-         ORDER BY next_attempt_at
+         ORDER BY kind = 'alerta_critica' DESC, next_attempt_at
          LIMIT ?3)
       RETURNING id, kind, ref, dedupe_key, attempts`,
   )
@@ -139,6 +144,14 @@ export const deliverOutbox = async (
         env.DB.prepare(
           "UPDATE orders SET email_status = ?2 WHERE id = ?1",
         ).bind(row.ref, emailStatus.slice(0, 200)),
+      );
+    }
+
+    if (row.kind === "alerta_critica" && status === "enviado") {
+      updates.push(
+        env.DB.prepare(
+          "UPDATE alerts SET email_sent_at = ?2 WHERE id = ?1",
+        ).bind(Number(row.ref), nowIso),
       );
     }
 

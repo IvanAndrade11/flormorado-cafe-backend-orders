@@ -13,7 +13,7 @@ import type { Env } from "@/types/env";
  *     conservador y el máximo observado en los últimos 7 días, y sube en la
  *     misma ejecución si una unidad cuesta más;
  *   · el margen entre 40 y 50 absorbe una estimación que falle, y pasar de 40
- *     queda registrado para la alerta.
+ *     abre una alerta (`cron_sobre_umbral`).
  */
 export const D1_PREVENTIVE = 40;
 export const D1_LIMIT = 50;
@@ -161,6 +161,7 @@ export type Operation =
   | "cerrar_sin_orden"
   | "recordatorios"
   | "correo"
+  | "alertas"
   | "cierre_ejecucion";
 
 // Valores conservadores para la primera ejecución y para cuando no hay datos
@@ -172,8 +173,9 @@ export type Operation =
 //   · cerrar_orden: cerrar en Mercado Pago la orden que ya no debe cobrar.
 //   · correo: renderizar desde la base y el envío a Resend (el reclamo y el
 //     lote final del outbox se reservan aparte, en `OUTBOX_FIXED_D1`).
-//   · cierre_ejecucion: lo pendiente al terminar y el registro de la
-//     ejecución, más el correo de una alerta crítica (FMC-0049, parte 2).
+//   · alertas: leer con qué evaluarlas y anotar el resultado. Su correo, si
+//     una es crítica, usa los que el outbox tiene siempre apartados.
+//   · cierre_ejecucion: lo pendiente al terminar y el registro de la ejecución.
 export const DEFAULT_COSTS: Record<Operation, Cost> = {
   conciliar: { d1: 3, mercado_pago: 2, resend: 0 },
   cancelar: { d1: 3, mercado_pago: 0, resend: 0 },
@@ -181,7 +183,8 @@ export const DEFAULT_COSTS: Record<Operation, Cost> = {
   cerrar_sin_orden: { d1: 3, mercado_pago: 0, resend: 0 },
   recordatorios: { d1: 2, mercado_pago: 0, resend: 0 },
   correo: { d1: 2, mercado_pago: 0, resend: 1 },
-  cierre_ejecucion: { d1: 4, mercado_pago: 0, resend: 1 },
+  alertas: { d1: 3, mercado_pago: 0, resend: 0 },
+  cierre_ejecucion: { d1: 3, mercado_pago: 0, resend: 0 },
 };
 
 /** Consultas fijas del outbox por ejecución: reclamar filas y anotar el resultado. */

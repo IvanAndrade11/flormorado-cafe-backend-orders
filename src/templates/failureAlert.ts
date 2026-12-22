@@ -28,6 +28,7 @@ const NOTICE_LABELS: Record<string, string> = {
   reembolso_pendiente: "Pago por reembolsar",
   recordatorio_reembolso: "Recordatorio de reembolso",
   pago_atascado: "Pago atascado",
+  alerta_critica: "Alerta crítica de pagos",
 };
 
 export interface FailedContactMessage {

@@ -39,6 +39,14 @@ export interface RefundState {
 }
 
 /**
+ * El saldo si Mercado Pago confirma todo lo declarado. Bajo cero, se habría
+ * devuelto de más.
+ */
+export const projectedBalance = (
+  state: Pick<RefundState, "balance" | "declaredPending">,
+) => state.balance - state.declaredPending;
+
+/**
  * El estado del reembolso de un pago, calculado entero desde sus movimientos
  * y lo reembolsado acumulado que reporta Mercado Pago (`refunded`). Es una
  * función pura: se vuelve a correr en cada cambio, así que una corrección o

@@ -30,6 +30,7 @@ import {
   deliverOutbox,
   OUTBOX_INSERT,
 } from "@/services/outbox";
+import { evaluateAlerts } from "@/services/paymentAlerts";
 import type { Env } from "@/types/env";
 import { CANCELLED } from "@/utils/constants";
 
@@ -42,12 +43,13 @@ import { CANCELLED } from "@/utils/constants";
  *
  * El orden de una ejecución:
  *   1. el costo estimado de cada operación, de los últimos 7 días;
- *   2. pedidos activos que perdieron su fecha (no debería pasar; se registra);
+ *   2. pedidos activos que perdieron su fecha (no debería pasar; abre alerta);
  *   3. lo vencido de cada categoría, hasta 16 por categoría, en una consulta;
  *   4. el reparto entre categorías y la conciliación, con presupuesto;
  *   5. los recordatorios al negocio;
- *   6. el outbox, que corre siempre;
- *   7. lo que quedó pendiente por categoría y el registro de la ejecución.
+ *   6. lo que quedó pendiente por categoría y, con eso, las alertas;
+ *   7. el outbox, que corre siempre;
+ *   8. el registro de la ejecución.
  */
 
 const MINUTE = 60 * 1000;
@@ -321,19 +323,21 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
   const budget = new CronBudget(meter, observed);
 
   // Lo que se deja apartado para después de conciliar: los recordatorios, el
-  // outbox con sus correos mínimos y el cierre (lo pendiente, el registro y el
-  // correo de una alerta crítica).
+  // alertas, el outbox con sus correos mínimos y el cierre (lo pendiente y el
+  // registro).
   const outboxFixed: Cost = { ...NO_COST, d1: OUTBOX_FIXED_D1 };
   const tailReserve = () =>
     sumCosts(
       budget.estimates.recordatorios,
+      budget.estimates.alertas,
       outboxFixed,
       scaleCost(budget.estimates.correo, OUTBOX_MIN_EMAILS),
       budget.estimates.cierre_ejecucion,
     );
 
   // 2. Un pedido sin pagar que perdió su fecha no lo vería nadie: se repara y
-  // queda registrado, porque es un error del código.
+  // abre una alerta, porque es un error del código.
+  let repaired: string[] = [];
   await step("reparar", async () => {
     const { results } = await env.DB.prepare(
       `UPDATE orders SET mp_next_check_at = ?1, mp_check_kind = 'incierto'
@@ -343,10 +347,9 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     )
       .bind(now.toISOString())
       .all<{ id: string }>();
-    if (results.length > 0) {
-      console.error("conciliacion_sin_fecha", {
-        pedidos: results.map((row) => row.id),
-      });
+    repaired = results.map((row) => row.id);
+    if (repaired.length > 0) {
+      console.error("conciliacion_sin_fecha", { pedidos: repaired });
     }
     steps.reparar = { pedidos: results.length };
   });
@@ -491,7 +494,8 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
           ).bind(now.toISOString(), iso(now.getTime() - STUCK_PAYMENT_MS)),
           env.DB.prepare(
             `${OUTBOX_INSERT}
-             SELECT 'recordatorio_reembolso', p.id, 'recordatorio_reembolso/' || p.id, ?1, ?1
+             SELECT 'recordatorio_reembolso', p.id,
+                    'recordatorio_reembolso/' || p.id || '/' || p.refund_opened_at, ?1, ?1
                FROM mp_payments p
               WHERE p.refund_case = 'abierto' AND p.refund_opened_at < ?2`,
           ).bind(now.toISOString(), iso(now.getTime() - REFUND_REMINDER_MS)),
@@ -500,7 +504,34 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     );
   }
 
-  // 6. Outbox: lo que quepa bajo el umbral preventivo, nunca menos de los
+  // 6. Lo que quedó pendiente, y con eso las alertas. Van antes de los correos
+  // para que el de una alerta crítica salga en esta misma ejecución. Lo que no
+  // se pudo medir se queda sin evaluar: no abre ni cierra nada.
+  const backlogBefore = meter.used();
+  const backlog = await step("pendientes", () => loadBacklog(env, now));
+  const backlogD1 = meter.used().d1 - backlogBefore.d1;
+
+  if (
+    !budget.fitsLimit(
+      budget.estimates.alertas,
+      sumCosts(outboxFixed, budget.estimates.cierre_ejecucion),
+    )
+  ) {
+    steps.alertas = { omitido: "presupuesto_d1" };
+  } else {
+    await step("alertas", async () => {
+      steps.alertas = await budget.run("alertas", () =>
+        evaluateAlerts(
+          env,
+          { backlog, mpRequests: meter.used().mercado_pago, mpErrors },
+          repaired,
+          now,
+        ),
+      );
+    });
+  }
+
+  // 7. Outbox: lo que quepa bajo el umbral preventivo, nunca menos de los
   // correos reservados ni más de lo que admite el límite duro.
   await step("correos", async () => {
     const used = meter.used();
@@ -549,16 +580,13 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     };
   });
 
-  // 7. Lo pendiente y el registro. El cierre lo mide también: su consulta y
-  // el lote del registro van sumados a mano, porque se escriben en ese lote.
-  const closingBefore = meter.used();
-  const backlog = (await step("pendientes", () => loadBacklog(env, now))) ?? {};
+  // 8. El registro. Su propio lote va sumado a mano, porque se escribe en él.
   const finishedAt = new Date();
   const total = meter.used();
   const d1Queries = total.d1 + 1;
   const http = total.mercado_pago + total.resend;
   budget.record("cierre_ejecucion", {
-    d1: total.d1 - closingBefore.d1 + 1,
+    d1: backlogD1 + 1,
     mercado_pago: 0,
     resend: 0,
   });
@@ -581,7 +609,7 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
         items,
         JSON.stringify(steps),
         JSON.stringify(budget.observed),
-        JSON.stringify(backlog),
+        JSON.stringify(backlog ?? {}),
         JSON.stringify(errors),
       ),
       env.DB.prepare("DELETE FROM cron_runs WHERE started_at < ?1").bind(
@@ -597,10 +625,11 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     conciliados: items,
     cancelados: cancelled,
     errores_mp: mpErrors,
-    pendientes: backlog,
+    pendientes: backlog ?? {},
   };
   // Pasar del umbral preventivo no debería ocurrir: si ocurre, una estimación
-  // se quedó corta. En la parte 2 de FMC-0049 esto abre una alerta.
+  // se quedó corta. La alerta la abre la siguiente ejecución, que ya puede leer
+  // el consumo completo de esta.
   if (d1Queries > D1_PREVENTIVE || http > HTTP_PREVENTIVE) {
     console.warn("cron_pagos_sobre_umbral", summary);
   }

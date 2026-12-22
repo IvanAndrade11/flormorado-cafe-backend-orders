@@ -1,4 +1,8 @@
 import {
+  criticalAlertHtml,
+  criticalAlertSubject,
+} from "@/templates/criticalAlert";
+import {
   confirmationHtml,
   confirmationSubject,
 } from "@/templates/orderConfirmation";
@@ -177,5 +181,44 @@ export const renderPaymentNotice = async (
     to: env.ORDERS_EMAIL_TO,
     subject: paymentNoticeSubject(notice),
     html: paymentNoticeHtml(notice),
+  };
+};
+
+/**
+ * El correo de una alerta crítica (`paymentAlerts.ts`). Sale aunque la alerta ya
+ * se haya cerrado mientras se reintentaba: el negocio tiene que saber que pasó.
+ */
+export const renderCriticalAlert = async (
+  env: Env,
+  alertId: string,
+): Promise<RenderedEmail | null> => {
+  const row = await env.DB.prepare(
+    `SELECT kind, ref, json_extract(detail, '$.pedido') AS order_id,
+            json_extract(detail, '$.monto') AS amount,
+            json_extract(detail, '$.desde') AS since
+       FROM alerts WHERE id = ?1`,
+  )
+    .bind(Number(alertId))
+    .first<{
+      kind: string;
+      ref: string;
+      order_id: string | null;
+      amount: number | null;
+      since: string | null;
+    }>();
+  if (!row) return null;
+
+  const alert = {
+    kind: row.kind,
+    ref: row.ref,
+    orderId: row.order_id,
+    amount: row.amount,
+    since: row.since,
+  };
+
+  return {
+    to: env.ORDERS_EMAIL_TO,
+    subject: criticalAlertSubject(alert),
+    html: criticalAlertHtml(alert),
   };
 };
