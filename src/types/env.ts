@@ -30,6 +30,19 @@ export interface Env {
   // Firma el token de sesión de cuentas de cliente (FMC-0048), separado de
   // ADMIN_PASSWORD: invalidar uno no afecta al otro.
   CUSTOMER_SESSION_SECRET: string;
+  // Mercado Pago (FMC-0049). Sin el token, pagar con Mercado Pago responde
+  // 503 y nada más cambia: así el código se puede mezclar antes de tener la
+  // cuenta lista, y quitarlo apaga la pasarela sin desplegar.
+  MP_ACCESS_TOKEN?: string;
+  // Clave secreta de los webhooks («Tus integraciones» → Webhooks). Sin ella
+  // se ignoran los avisos y los pagos se confirman por el regreso del
+  // comprador o por el cron.
+  MP_WEBHOOK_SECRET?: string;
+  // Origen de la tienda, para las `back_urls` de Mercado Pago. En
+  // wrangler.toml porque es público; en local, `http://localhost:4321` en
+  // `.dev.vars` (Mercado Pago descarta las que no son https, ver
+  // docs/mercadoPago.md).
+  STORE_BASE_URL: string;
   // Limitadores de `wrangler.toml` (`[[ratelimits]]`). Son opcionales en el
   // tipo porque en pruebas y en `wrangler dev` sin configurar no existen, y el
   // servicio debe seguir funcionando sin ellos.

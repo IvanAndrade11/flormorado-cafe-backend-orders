@@ -48,15 +48,31 @@ const totalRow = (label: string, value: string, strong = false) => `
     </td>
   </tr>`;
 
+/**
+ * Lo que el correo usa de la solicitud. Un pedido de Mercado Pago se confirma
+ * después, desde la fila guardada, así que el correo no puede exigir la
+ * solicitud completa.
+ */
+export interface ConfirmationRequest {
+  contact: Pick<OrderRequest["contact"], "name">;
+  delivery: OrderRequest["delivery"];
+  payment: Pick<OrderRequest["payment"], "method">;
+}
+
 /** Qué sigue después de confirmar, que depende del método de pago. */
 const nextSteps = (
-  request: OrderRequest,
+  request: ConfirmationRequest,
   total: number,
   orderId: string,
   instructions?: BreBInstructions,
 ) => {
   if (request.payment.method === "cash_on_delivery") {
     return `Pagas al momento de recibir tu pedido. Ten listos <strong>${formatCop(total)}</strong> en efectivo.`;
+  }
+
+  // Este correo solo sale cuando Mercado Pago ya aprobó el pago.
+  if (request.payment.method === "mercado_pago") {
+    return `Recibimos tu pago de <strong>${formatCop(total)}</strong> con Mercado Pago. Ya empezamos a preparar tu pedido.`;
   }
 
   if (!instructions) {
@@ -73,7 +89,7 @@ const nextSteps = (
 
 export interface ConfirmationArgs {
   orderId: string;
-  request: OrderRequest;
+  request: ConfirmationRequest;
   lines: PricedLine[];
   totals: Totals;
   paymentInstructions?: BreBInstructions;

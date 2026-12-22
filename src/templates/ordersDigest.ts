@@ -84,7 +84,9 @@ const orderBlock = (order: DigestOrder) => `
           ${
             order.paymentMethod === "cash_on_delivery"
               ? `<strong>Cobrar ${formatCop(order.total)}</strong> contraentrega`
-              : `<strong>${formatCop(order.total)}</strong> por llave BRE-B — verificar que la transferencia llegó`
+              : order.paymentMethod === "mercado_pago"
+                ? `<strong>${formatCop(order.total)}</strong> pagados con Mercado Pago — listo para preparar`
+                : `<strong>${formatCop(order.total)}</strong> por llave BRE-B — verificar que la transferencia llegó`
           }
         </div>
       </td>

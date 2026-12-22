@@ -42,7 +42,9 @@ export type DigestOutcome =
 
 /**
  * Manda un correo con los pedidos que el negocio todavía no ha visto, hasta
- * BATCH_SIZE, y los marca como reportados.
+ * BATCH_SIZE, y los marca como reportados. Un pedido de Mercado Pago entra
+ * cuando se paga (FMC-0049): antes no hay nada que preparar, y si nunca se
+ * paga se cancela sin que el negocio tenga que verlo.
  */
 const sendDigestBatch = async (env: Env): Promise<DigestOutcome> => {
   const { results: orders } = await env.DB.prepare(
@@ -51,6 +53,7 @@ const sendDigestBatch = async (env: Env): Promise<DigestOutcome> => {
             total, prices_verified
        FROM orders
       WHERE digest_sent = 0
+        AND NOT (payment_method = 'mercado_pago' AND paid_at IS NULL)
       ORDER BY created_at ASC
       LIMIT ?1`,
   )

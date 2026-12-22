@@ -1,4 +1,11 @@
 import { verifySessionToken } from "@/services/accountAuth";
+import {
+  canStartPayment,
+  paymentExpiresAt,
+  storedPaymentState,
+  type MpOrderRow,
+  type PaymentState,
+} from "@/services/mpOrders";
 import type { Env } from "@/types/env";
 
 // --- Cuentas de cliente (FMC-0048; identidad por correo desde FMC-0053) -----
@@ -228,22 +235,85 @@ export interface AccountOrderRow {
   status: string;
   payment_method: string;
   total: number;
+  /**
+   * Cómo va el pago de un pedido de Mercado Pago que sigue en `nuevo`; `null` en
+   * los demás. Es lo guardado: quien consulta a Mercado Pago es `/orders/:id/pago`.
+   */
+  payment_state: PaymentState | null;
+  /**
+   * El medio del pago que pagó el pedido, con los nombres de Mercado Pago
+   * (`credit_card`, `pse`…). `null` si nadie ha pagado o no fue por Mercado Pago.
+   */
+  paid_method_type: string | null;
+  paid_method_id: string | null;
 }
 
-/** Historial para la cuenta -- deliberadamente menos campos que el del panel admin, que no debe exponerse al cliente. */
+// Lo que hace falta para saber cómo va el pago. No sale en las respuestas: de
+// aquí solo se derivan los campos `payment_*`.
+const PAYMENT_COLUMNS = `idempotency_key, paid_at, mp_checkout_url, mp_expires_at,
+  mp_status, mp_status_detail, mp_in_progress_since`;
+
+// Solo el pago aplicado, que es uno por pedido: un rechazo previo pudo ser con otro medio.
+const PAID_METHOD_COLUMNS = `
+  (SELECT p.method_type FROM mp_payments p
+    WHERE p.order_id = orders.id AND p.applied = 1) AS paid_method_type,
+  (SELECT p.method_id FROM mp_payments p
+    WHERE p.order_id = orders.id AND p.applied = 1) AS paid_method_id`;
+
+type PaymentColumns = Pick<
+  MpOrderRow,
+  | "idempotency_key"
+  | "paid_at"
+  | "mp_checkout_url"
+  | "mp_expires_at"
+  | "mp_status"
+  | "mp_status_detail"
+  | "mp_in_progress_since"
+>;
+
+const pendingPaymentState = (
+  order: { status: string; payment_method: string } & PaymentColumns,
+) =>
+  order.payment_method === "mercado_pago" && order.status === "nuevo"
+    ? storedPaymentState(order)
+    : null;
+
+/**
+ * Historial para la cuenta -- deliberadamente menos campos que el del panel admin, que no debe exponerse al cliente.
+ * Sin `limit` van todos los pedidos.
+ */
 export const listAccountOrders = async (
   env: Env,
   accountId: number,
-): Promise<AccountOrderRow[]> => {
-  const rows = await env.DB.prepare(
-    `SELECT id, created_at, status, payment_method, total
-     FROM orders WHERE account_id = ?1
-     ORDER BY created_at DESC`,
-  )
-    .bind(accountId)
-    .all<AccountOrderRow>();
+  { limit, offset }: { limit: number | null; offset: number },
+): Promise<{ orders: AccountOrderRow[]; total: number }> => {
+  const [rows, countRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, created_at, status, payment_method, total, ${PAYMENT_COLUMNS},
+              ${PAID_METHOD_COLUMNS}
+       FROM orders WHERE account_id = ?1
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?2 OFFSET ?3`,
+    )
+      // En SQLite, un `LIMIT` negativo es sin tope.
+      .bind(accountId, limit ?? -1, offset)
+      .all<Omit<AccountOrderRow, "payment_state"> & PaymentColumns>(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE account_id = ?1")
+      .bind(accountId)
+      .first<{ n: number }>(),
+  ]);
 
-  return rows.results;
+  const orders = rows.results.map((row) => ({
+    id: row.id,
+    created_at: row.created_at,
+    status: row.status,
+    payment_method: row.payment_method,
+    total: row.total,
+    payment_state: pendingPaymentState(row),
+    paid_method_type: row.paid_method_type,
+    paid_method_id: row.paid_method_id,
+  }));
+  return { orders, total: countRow?.n ?? 0 };
 };
 
 export interface AccountOrderItem {
@@ -268,6 +338,17 @@ export interface AccountOrderDetail {
   neighborhood: string;
   address: string;
   additional_info: string | null;
+  payment_state: PaymentState | null;
+  /**
+   * La llave con que `/checkout/pago` consulta este pago, mientras haya algo que
+   * hacer allí: pagarlo o ver cómo va uno en curso. `null` si no.
+   */
+  payment_key: string | null;
+  /** Hasta cuándo se puede empezar a pagar. */
+  payment_expires_at: string | null;
+  /** Igual que en `AccountOrderRow`. */
+  paid_method_type: string | null;
+  paid_method_id: string | null;
   items: AccountOrderItem[];
 }
 
@@ -279,16 +360,27 @@ export const getAccountOrderDetail = async (
   env: Env,
   accountId: number,
   orderId: string,
+  now: Date,
 ): Promise<AccountOrderDetail | null> => {
-  const order = await env.DB.prepare(
+  const row = await env.DB.prepare(
     `SELECT id, created_at, status, payment_method, subtotal, shipping, total,
-            city, neighborhood, address, additional_info
+            city, neighborhood, address, additional_info, ${PAYMENT_COLUMNS},
+            ${PAID_METHOD_COLUMNS}
      FROM orders WHERE account_id = ?1 AND id = ?2`,
   )
     .bind(accountId, orderId)
-    .first<Omit<AccountOrderDetail, "items">>();
+    .first<
+      Omit<
+        AccountOrderDetail,
+        "items" | "payment_state" | "payment_key" | "payment_expires_at"
+      > &
+        PaymentColumns
+    >();
 
-  if (!order) return null;
+  if (!row) return null;
+
+  const state = pendingPaymentState(row);
+  const pending = state !== null && state !== "aprobado";
 
   const items = await env.DB.prepare(
     `SELECT product_id, name, brand, grinding, size, unit_price, quantity
@@ -297,5 +389,26 @@ export const getAccountOrderDetail = async (
     .bind(orderId)
     .all<AccountOrderItem>();
 
-  return { ...order, items: items.results };
+  return {
+    id: row.id,
+    created_at: row.created_at,
+    status: row.status,
+    payment_method: row.payment_method,
+    subtotal: row.subtotal,
+    shipping: row.shipping,
+    total: row.total,
+    city: row.city,
+    neighborhood: row.neighborhood,
+    address: row.address,
+    additional_info: row.additional_info,
+    payment_state: state,
+    payment_key:
+      pending && (state === "pendiente" || canStartPayment(row, now))
+        ? row.idempotency_key
+        : null,
+    payment_expires_at: pending ? paymentExpiresAt(row) : null,
+    paid_method_type: row.paid_method_type,
+    paid_method_id: row.paid_method_id,
+    items: items.results,
+  };
 };
