@@ -1,0 +1,653 @@
+# Mercado Pago (`FMC-0049`)
+
+Pago con tarjeta (crédito, débito o prepago), PSE o Transferencia con Bancolombia
+en las compras sueltas, con **Checkout Pro vía Orders API**. Se suma a contraentrega y BRE-B; no los reemplaza. La
+suscripción mensual es la segunda entrega del mismo ticket y se documenta aquí
+cuando llegue.
+
+## Por qué Orders y no Preferences
+
+Mercado Pago ofrece Checkout Pro de dos formas. Su referencia marca la de
+**Preferences** como «Legacy»: sigue soportada, pero las funciones nuevas solo
+llegan a **Orders**, y para una integración nueva recomienda Orders. Se eligió
+Orders el 2026-12-17, antes de mezclar nada, porque además resuelve en el origen
+tres riesgos de este flujo:
+
+- **Una sola orden por pedido.** La creación acepta `X-Idempotency-Key`: con la
+  misma llave, Mercado Pago devuelve la orden que ya creó.
+- **Vencimiento y estado del pago, por separado.** La orden tiene su propio
+  vencimiento (`expiration_time`) y un estado distinto del de sus pagos, así que
+  un PSE en curso no se confunde con un enlace vencido.
+- **Reembolsos con estado** (`refunded`, `partially_refunded`), visibles al
+  consultar la orden.
+
+La versión con Preferences quedó como parche aparte, por si el sandbox mostrara
+que Orders no sirve en Colombia.
+
+## Cómo funciona
+
+1. La tienda manda el pedido a `POST /orders` con `payment.method: "mercado_pago"`.
+   El backend lo valida y lo cotiza como cualquier otro, lo guarda en `nuevo` con
+   `email_status = 'espera_pago'` y abre su **orden** de Mercado Pago:
+   - un solo ítem por el total, envío incluido;
+   - `external_reference` = número de pedido;
+   - sin efectivo ni cajero (`ticket`, `atm`), porque un pago que tarda días no
+     cabe en la ventana del pedido;
+   - vence a las 24 horas de creado el pedido (`expiration_time`, como duración);
+   - `X-Idempotency-Key` sacada del número de pedido.
+2. Responde `201` con `pagoUrl` (el `checkout_url`) y la tienda lleva al comprador a
+   pagar allá. Los datos de la tarjeta o del banco se escriben en la página de
+   Mercado Pago y nunca pasan por este servicio. Si Mercado Pago no respondió, `pagoUrl` viene `null`: el
+   pedido ya está guardado y la tienda pide el enlace otra vez a
+   `GET /orders/:id/pago`.
+3. El pago se confirma por **cualquiera de tres vías**, y las tres hacen lo mismo:
+   le piden a la API la orden **y los pagos del pedido**, y nunca le creen al aviso
+   (ver «La orden y sus pagos»).
+   - **Webhook** (`POST /webhooks/mercadopago`): avisos de órdenes y de pagos.
+     Verifica la firma, responde 200 de inmediato y consulta en segundo plano.
+   - **Regreso del comprador** (`GET /orders/:id/pago?llave=…`): la página
+     `/checkout/pago` de la tienda la llama al volver de Mercado Pago.
+   - **Cron de pagos** (cada 15 minutos, todo el día).
+4. Con un pago aprobado —de este pedido, en pesos y por el total exacto— el pedido
+   pasa de `nuevo` a `pago_confirmado` con actor `pasarela` (o `cron`), se guarda
+   `paid_at` y la confirmación al cliente queda en el **outbox**, que la envía de
+   inmediato. Todo eso va en un lote que exige que el pedido siga en `nuevo` y sin
+   pagar: si llegan las tres vías a la vez, el estado cambia una vez y el correo
+   queda encolado una vez.
+
+Un pedido de Mercado Pago sin pagar **no sale en el resumen** al negocio ni en las
+alertas: no hay nada que preparar. Entra al resumen cuando se paga.
+
+### Una sola orden por pedido
+
+Dos solicitudes a la vez (el `POST` y su reintento, dos pestañas, el regreso del
+comprador) no pueden abrir dos órdenes:
+
+- La llave de idempotencia sale del número de pedido, así que Mercado Pago
+  devuelve la misma orden a todas.
+- La orden se guarda solo si el pedido no tenía una (`WHERE mp_order_id IS NULL`).
+  La solicitud que llega tarde devuelve el enlace de la que se guardó; el suyo
+  nunca sale del Worker y nadie puede pagarlo. Si eso pasa queda en el registro
+  como `orden_mp_descartada`.
+- Con la orden guardada, el enlace se devuelve sin llamar a Mercado Pago. Nunca se
+  abre una segunda, tampoco después de vencida la primera.
+
+### Cierre de la orden
+
+El mismo enlace acepta más de un pago: uno que no llega a la orden la deja en
+`created`, y para Mercado Pago nadie ha pagado. Por eso, cuando el pedido se paga o se
+cancela, el backend cierra la orden (`POST /v1/orders/{id}/cancel`) y el enlace deja
+de cobrar. Un pago ya aprobado no se toca.
+
+- Se decide en cada consulta (`shouldCloseMpOrder`): pedido pagado o cancelado y
+  orden que todavía acepta pagos. Si el cierre falla, queda en el registro como
+  `orden_mp_no_cerrada` y la consulta siguiente lo reintenta.
+- El pedido no depende del cierre: se confirma o se cancela igual. Y si aun así entra
+  un segundo pago, se registra como cobro doble o pago tardío.
+- Un pago rechazado o en curso **no** cierra la orden: el comprador puede reintentar.
+
+### Vencimiento del enlace y estado del pago
+
+Son dos cosas distintas y se guardan por separado:
+
+- **`mp_expires_at`**: hasta cuándo se puede _empezar_ un pago. Son las 24 horas
+  del pedido. No se abre una orden si quedan menos de 30 minutos, porque PSE le da
+  20 al comprador en el banco.
+- **`mp_status`** y la tabla **`mp_payments`**: el estado real de la orden y de
+  cada pago, como lo reporta Mercado Pago.
+
+| Enlace               | Pagos                                    | Qué pasa                                                   |
+| -------------------- | ---------------------------------------- | ---------------------------------------------------------- |
+| Vigente              | Ninguno o rechazados                     | `nuevo`; la tienda ofrece pagar o reintentar (misma orden) |
+| Vigente o vencido    | Uno en curso (PSE en el banco, revisión) | `nuevo`, «pago en proceso»; ni enlace nuevo ni cancelación |
+| Cualquiera           | Uno aprobado                             | `pago_confirmado`                                          |
+| 26 h desde el pedido | Ninguno, o todos rechazados              | El cron cancela (actor `cron`)                             |
+| Cualquiera           | Uno en curso hace más de 48 h            | Aviso al negocio; el pedido no se cancela solo             |
+| Pedido ya cancelado  | Uno aprobado tarde                       | Sigue cancelado; reembolso adeudado y aviso al negocio     |
+
+**Nunca se cancela antes de las 26 horas** (24 de enlace y 2 de gracia, para un
+pago que empezó justo antes de vencer y tarda en aparecer), aunque Mercado Pago
+ya reporte la orden cerrada. Y solo sobre una consulta **confiable**: Mercado Pago
+respondió por la orden y por los pagos, la respuesta se aplicó o era idéntica a lo guardado, no hay pago
+aprobado ni en curso, y no hay nada que una persona tenga que mirar. La hora
+programada nunca decide sola: quien cancela vuelve a comprobar las 26 horas
+reales.
+
+## Conciliación
+
+### La orden y sus pagos
+
+Un pago aprobado puede **no aparecer nunca en su orden**: pasó en el sandbox el
+2026-12-21 en los dos pedidos pagados ese día. La orden seguía en `created`, y con
+solo mirarla el cron habría cancelado un pedido pagado. Por eso cada consulta hace
+dos peticiones a la vez y junta las respuestas (`parseSnapshot`,
+`src/services/mpOrders.ts`):
+
+- `GET /v1/orders/{id}`: el total, el vencimiento y si la orden sigue abierta;
+- `GET /v1/payments/search?external_reference=FM-…`: los pagos del pedido, aparezcan
+  o no en la orden, con lo reembolsado acumulado.
+
+| Caso                                                    | Qué se hace                                                                                                                                                                                 |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| El mismo pago viene en las dos                          | Es uno solo, por su número de operación (`reference_id` en la orden, `id` en la búsqueda). Si la orden trae otro código, como en PSE, se emparejan por monto y situación. Manda la búsqueda |
+| Pago aprobado que la orden no muestra                   | Confirma el pedido si es por el total exacto y en pesos, y queda en el registro como `pago_mp_fuera_de_la_orden`                                                                            |
+| Pago aprobado por otro monto o en otra moneda           | No confirma: incidencia `monto_no_coincide`. Solo se acepta otro monto si la propia orden se da por pagada, porque la cubrieron varios pagos                                                |
+| Segundo pago aprobado, esté o no en la orden            | Cobro doble: reembolso adeudado y aviso al negocio                                                                                                                                          |
+| La búsqueda falla o viene incompleta                    | La consulta cuenta como fallida: se reintenta, no se cancela y `/pago` no ofrece el enlace. La excepción es una orden ya pagada, que alcanza para confirmar                                 |
+| El pago aplicado desaparece de las dos y hay otro nuevo | Incidencia `pago_aplicado_cambio`, sin abrir un reembolso: no se sabe si es un cobro doble o el mismo pago                                                                                  |
+
+Por lo mismo, en un pedido pagado `mp_status` puede quedarse en `created`: el
+estado del pago está en `mp_payments`, no ahí. Y en `mp_payments` también quedan
+los intentos rechazados.
+
+### Montos en pesos enteros
+
+Mercado Pago manda los montos como texto decimal en la orden y como número en los
+pagos. `parsePesos` (`src/utils/money.ts`) los lee sin pasar por coma flotante:
+
+- `"45000"` y `"45000.00"` son 45.000;
+- `"45000.50"` **no se redondea**: la respuesta entera queda sin aplicar y el
+  pedido con la incidencia `monto_invalido`, porque en COP no hay centavos y un
+  monto así dice que algo cambió;
+- un campo que no llegó **conserva lo guardado**. Antes un `refunded_amount`
+  ausente se leía como 0 y borraba lo reembolsado. La excepción es un pago con
+  estado `refunded` sin el campo: se toma reembolsado por su monto.
+
+La `0014` lo exige también en la base: toda columna de dinero lleva
+`CHECK (typeof(...) = 'integer')`.
+
+### Respuestas antiguas
+
+Las tres vías pueden consultar la misma orden a la vez, y una respuesta lenta
+puede llegar después de otra más nueva. Cada pedido guarda la fecha de la
+última respuesta aplicada (`mp_updated_at`, la más nueva entre el
+`last_updated_date` de la orden y el `date_last_updated` de sus pagos, porque un
+pago que no llega a la orden tampoco mueve la fecha de la orden) y una **huella**: un SHA-256 de lo financiero (estados y montos de la orden
+y de sus pagos). La fecha sola no identifica una versión: dos respuestas pueden
+tener la misma y datos distintos.
+
+| La respuesta, frente a lo guardado | Qué se hace                                                     |
+| ---------------------------------- | --------------------------------------------------------------- |
+| Fecha más vieja                    | No se aplica                                                    |
+| Fecha más nueva                    | Se aplica                                                       |
+| Misma fecha y misma huella         | Se ignora; cuenta como consulta exitosa                         |
+| Misma fecha y otra huella          | No se aplica; se guarda la huella vista y se vuelve a consultar |
+
+Cerrar la orden le pone una fecha más nueva que la del pago, así que una búsqueda
+atrasada ya no se reconoce por la fecha. Si en la primera hora después de confirmar la
+respuesta no trae el pago aplicado, o lo trae sin aprobar, se toma por vieja
+(`pagos_mp_busqueda_atrasada`); después de esa hora es la incidencia
+`pago_aplicado_cambio`.
+
+Una fecha ausente o ilegible cuenta como «misma fecha». Si dos consultas seguidas
+traen la misma huella nueva, esa es la versión vigente y se aplica. Si a la
+tercera sigue cambiando, queda la incidencia `respuesta_cambiante`.
+
+### Versión del dinero
+
+Toda escritura del dinero de un pedido —aplicar una orden, cancelarlo, abrir su
+orden— va en un lote cuya primera instrucción cambia `orders.mp_state_stamp`
+**solo si sigue siendo la que se leyó**, y las demás exigen la nueva. Si otra vía
+escribió entre la lectura y el lote, el lote entero no escribe nada: ni pagos, ni
+reembolsos, ni calendario. Las decisiones (qué pago gana, qué reembolso se abre,
+cómo queda cada saldo) se toman en TypeScript con los pagos y movimientos leídos
+en una sola consulta.
+
+La cancelación del cron usa la versión que dejó su propia consulta, y además
+exige que el pedido siga en `nuevo` y sin pagar: desde `pago_confirmado` también
+se puede cancelar, y sin eso un pago confirmado por el webhook entre la consulta y
+la cancelación terminaba cancelado.
+
+### Calendario
+
+Cada pedido de Mercado Pago lleva su próxima revisión (`mp_next_check_at`) y su
+categoría (`mp_check_kind`). El cron solo toma lo vencido; nunca recorre todos los
+pedidos.
+
+| Categoría  | Cuándo                                                                                                                                  |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `en_curso` | Un pago que todavía puede aprobarse: cada 15 min la primera hora, después cada hora, sin variación                                      |
+| `incierto` | La última consulta no sirvió (error, respuesta vieja o cambiante): a los 15, 30, 60 y 120 min ±20 %. Con una incidencia, cada 2 h ±20 % |
+| `cierre`   | La hora exacta de cancelar (26 h), sin variación. También el pedido sin orden de Mercado Pago o con la orden cerrada                    |
+| `rutina`   | Un pedido abierto sin novedades                                                                                                         |
+
+**La rutina** cuenta el intervalo desde la revisión que de verdad ocurrió, con la
+variación (±20 %) en el intervalo y no en la edad del pedido: 30 min, 1,5 h, 4 h y
+de ahí cada 5 h, y nunca más de 6 h entre dos revisiones. Si la siguiente cayera
+después del vencimiento, se reemplaza: por el cierre si queda a 6 h o menos, y si
+no, por una última revisión a las 23 h 30 min. Así ninguna revisión de rutina cae
+entre el vencimiento y el cierre.
+
+Un pedido pagado o cancelado, sin pagos en curso ni incidencias, queda sin próxima
+revisión. Vuelve a tenerla si llega un aviso del webhook o si su vigilancia
+encuentra algo.
+
+### Vigilancia posterior al cierre
+
+Un pedido que llega a un estado final con orden de Mercado Pago recibe dos
+revisiones más, aparte del calendario (`mp_audit_next_at`, `mp_audit_step`): a
++1 día y a +7 días, ±20 %. Sirven para ver reembolsos, contracargos o cambios
+que no avisó nadie. Si una encuentra una incidencia, el pedido vuelve a
+`incierto` y la incidencia queda en `mp_anomaly`; **el estado del pedido nunca se
+revierte**. Cuando un reembolso queda resuelto, la vigilancia vuelve a empezar.
+
+Incidencias que puede dejar una consulta (`mp_anomaly`): `monto_invalido`,
+`monto_no_coincide` (la orden pagada no es por el total), `respuesta_cambiante`,
+`reembolso_retrocede` (lo reembolsado bajó) y `pago_aplicado_cambio` (el pago que
+confirmó el pedido dejó de estar aprobado, o ya no aparece). El módulo de alertas
+de la parte 2 las muestra en el panel.
+
+### Correos: outbox
+
+Cada correo que depende de un cambio se escribe en la tabla `outbox` **en el mismo
+lote** que el cambio: no hay pago confirmado sin su correo pendiente, ni correo de
+un cambio que no ocurrió.
+
+- **Primer intento inmediato**, en segundo plano. Si falla o el Worker se corta, el
+  cron de pagos lo reintenta a los 15 minutos, 30, 1 hora y 2 horas.
+- **Cada fila se reclama** con un `UPDATE … RETURNING` antes de enviarse (estado
+  `enviando`, bloqueada 5 minutos): dos ejecuciones a la vez nunca toman la misma.
+- **La clave de la fila es la `Idempotency-Key` de Resend** (`confirmacion_pago/FM-…`).
+  Resend la recuerda 24 horas y no reenvía lo que ya aceptó, así que un reintento
+  después de un corte entre «Resend lo aceptó» y «lo anotamos» no duplica el correo.
+- A los 5 intentos queda `fallido`. Si es la confirmación al cliente,
+  `orders.email_status` pasa a `fallo: …` y entra en la alerta horaria como
+  cualquier pedido; mientras se reintenta dice `reintentando: …` y no alerta. Si es
+  un aviso al negocio, la alerta lo trae en su propia sección.
+
+| Tipo                     | A quién | Cuándo                                                      |
+| ------------------------ | ------- | ----------------------------------------------------------- |
+| `confirmacion_pago`      | Cliente | Al confirmarse el pago                                      |
+| `reembolso_pendiente`    | Negocio | Cobro doble, o pago aprobado en un pedido cancelado         |
+| `recordatorio_reembolso` | Negocio | Un reembolso lleva más de 3 días abierto (una vez por pago) |
+| `pago_atascado`          | Negocio | Un pago lleva más de 48 horas en curso (una vez por pedido) |
+
+Los avisos de reembolso se arman al enviarse: el recordatorio dice lo que **falta**
+por devolver, no lo que se debía al principio.
+
+## Reembolsos
+
+Se hacen **a mano en el panel de Mercado Pago**. Aquí queda su rastro, por pago y
+no por pedido, como **movimientos inmutables** (`refund_movements`). Es aparte del
+estado del pedido: ese dice qué pasa con el café y este qué pasa con el dinero.
+
+### Movimientos
+
+| `kind`            | Qué es                                                                                          |
+| ----------------- | ----------------------------------------------------------------------------------------------- |
+| `adeudado`        | Lo que hay que devolver, con su motivo                                                          |
+| `devuelto_fuera`  | Lo que el negocio devolvió por otro medio (una transferencia)                                   |
+| `condonado`       | Lo que se acordó no devolver                                                                    |
+| `declarado_mp`    | Lo que el negocio dice haber reembolsado en Mercado Pago, antes de que Mercado Pago lo confirme |
+| `intento_fallido` | Constancia de un intento que no salió; no mueve dinero (monto 0)                                |
+
+- Un movimiento **no se edita ni se borra** (triggers `movimiento_inmutable`). Un
+  error se arregla con una **corrección**: un movimiento nuevo que apunta al
+  original (`corrects_id`), con monto con signo. La base copia la clase del
+  original, no deja corregir una corrección ni un `intento_fallido`, y no deja que
+  el neto del original con todas sus correcciones baje de cero
+  (`correccion_negativa`).
+- **Lo reembolsado** no es un movimiento: es el acumulado que reporta Mercado Pago
+  en cada pago (`mp_payments.refunded_amount`), y solo lo escribe una consulta.
+
+### Saldo y estados
+
+Todo se recalcula desde los movimientos en cada cambio (`computeRefund`,
+`src/utils/refunds.ts`), así que nada se acumula sobre un valor viejo:
+
+- **Saldo** = adeudado − reembolsado por Mercado Pago − devuelto fuera − condonado.
+- **Saldo proyectado** = saldo − declarado sin confirmar.
+
+Lo que confirma Mercado Pago se reparte entre las declaraciones **por tramos y en
+orden**. Cada declaración guarda en `mp_baseline` lo reembolsado al registrarse:
+lo confirmado entre la base de una declaración y la de la siguiente solo cubre
+declaraciones que ya existían, la más antigua primero, y cada peso cubre una sola.
+Lo confirmado antes de la primera declaración cuenta como reembolsado pero no
+cubre ninguna. Ejemplo (en miles): Mercado Pago confirma 20; se declaran 30 (base
+20); Mercado Pago confirma 10 más; se declaran 15 (base 30). La primera queda con
+10 confirmados y 20 pendientes y la segunda con 15 pendientes. Si Mercado Pago
+confirma 25 más, la primera queda cubierta y la segunda con 5 confirmados y 10
+pendientes.
+
+| Columna (`mp_payments`) | Valores                                                       | Qué dice                                          |
+| ----------------------- | ------------------------------------------------------------- | ------------------------------------------------- |
+| `refund_status`         | `pendiente`, `parcial`, `realizado` (`solicitado`, reservado) | Lo que Mercado Pago confirma frente a lo adeudado |
+| `refund_case`           | `abierto`, `por_verificar`, `resuelto`, `excedido`            | La situación comercial, por el saldo              |
+
+`excedido` es un saldo negativo (se devolvió de más); `por_verificar`, un saldo con
+declaraciones sin confirmar. Cada cambio deja una fila en `mp_refund_history`.
+
+### Cuándo se abre uno
+
+El reembolso adeudado lo abre el sistema, una vez por motivo y por pago:
+
+- entra un segundo pago aprobado en un pedido ya pagado (`pago_duplicado`);
+- entra un pago aprobado en un pedido cancelado (`pedido_cancelado`);
+- el negocio cancela un pedido ya pagado (`pedido_cancelado`).
+
+Si después el negocio corrige lo adeudado, la corrección se respeta y no se vuelve
+a abrir. Un reembolso abierto se verifica contra Mercado Pago cada 6 horas; uno
+declarado, a la hora y después cada 6.
+
+Mercado Pago permite reembolsar hasta 180 días después de aprobado el pago.
+
+**Pendiente para la parte 2:** las rutas para que el negocio registre movimientos
+(devuelto fuera, condonado, declarado, intento fallido y correcciones) y
+`solicitud_cliente`. Mientras tanto la marca manual de la Tanda A
+(`PATCH …/refund`) salió: escribía el estado a mano, que ahora se deriva.
+
+### Lo que puede hacer el negocio
+
+- Un pedido de Mercado Pago en `nuevo` solo se puede **cancelar**: el pago lo
+  confirma únicamente la pasarela (`nextStatuses`). Desde `pago_confirmado` sigue
+  el flujo normal, igual que BRE-B. Al cancelar uno con orden, el pedido queda en
+  `incierto` para volver a consultarlo de inmediato, por si entraba un pago.
+- `GET /admin/orders/:id` trae `payments` (los pagos, con su reembolso derivado),
+  `refundMovements` y `refundHistory`.
+- `GET /admin/orders?reembolso=abierto` (o `por_verificar`, `resuelto`,
+  `excedido`) lista los pedidos con un reembolso en esa situación, y cada fila trae
+  `refunds_pending` (abiertos, por verificar o excedidos).
+
+### Otros casos
+
+- **Orden por otro monto o en otra moneda.** No confirma el pedido, queda la
+  incidencia `monto_no_coincide` y el pedido se trata como «en proceso» para que
+  el cron no lo cancele. No debería ocurrir: la orden lleva el total exacto.
+- **Catálogo caído.** Con BRE-B o contraentrega el pedido entra con el precio del
+  navegador y una persona lo revisa; con Mercado Pago se responde
+  `503 catalogo_no_disponible`, porque un cobro automático no puede usar un precio
+  que nadie verificó.
+
+## Configuración
+
+| Qué                 | Dónde                                               | Notas                                                                                                                           |
+| ------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `MP_ACCESS_TOKEN`   | Secreto (`npx wrangler secret put MP_ACCESS_TOKEN`) | Access token de **producción** de la aplicación. Sin él, `mercado_pago` responde `503 pasarela_no_disponible` y nada más cambia |
+| `MP_WEBHOOK_SECRET` | Secreto                                             | «Tus integraciones» → tu aplicación → Webhooks → clave secreta. Sin él, los avisos se ignoran y confirman el regreso y el cron  |
+| `STORE_BASE_URL`    | Variable en `wrangler.toml`                         | Origen de la tienda, para las URLs de regreso                                                                                   |
+| Cron de pagos       | `crons` en `wrangler.toml`                          | `*/15 * * * *`. `src/index.ts` lo distingue del resumen por ese texto: si se cambia en uno, se cambia en el otro                |
+
+**Webhook.** En «Tus integraciones» → Webhooks → modo productivo:
+
+- URL: `https://flormorado-cafe-backend-orders.flormoradocafecol.workers.dev/webhooks/mercadopago`
+- Eventos: **Order (Mercado Pago)** y **Pagos**. El de pagos (`payment`) hace falta
+  porque un pago que no llega a la orden no la cambia, y sin él se confirmaría solo
+  al volver el comprador o al pasar el cron.
+
+La orden **no** lleva `config.online.callback_url`: los avisos llegan por el webhook
+del panel, que sí van firmados. La documentación nombra el tópico `order` en una
+página y `orders_v2` en otra, y el webhook acepta los dos.
+
+**Firma.** `x-signature` trae `ts=…,v1=…`. El `v1` es un HMAC-SHA256, en
+hexadecimal, de `id:<data.id>;request-id:<x-request-id>;ts:<ts>;`, firmado con
+`MP_WEBHOOK_SECRET`. El `data.id` sale de la URL del aviso, no del cuerpo, y va en
+minúscula (los ids de orden son alfanuméricos; los de pago, numéricos). Un valor que no llegó se quita de
+la plantilla con su etiqueta. Un aviso con la firma mala se registra como
+`webhook_mp_ignorado` y se responde 200 igual: un error haría que Mercado Pago lo
+reintentara cada 15 minutos sin fin, y el cron recupera el pago de todos modos.
+
+## Límites del plan gratuito y presupuesto del cron
+
+En el plan gratuito una invocación admite **50 consultas a D1** (un `batch` cuenta
+como una) y **50 peticiones externas**, entre Mercado Pago **y Resend**. Por eso
+los pagos tienen su propio trigger: no comparten el cupo con el resumen y las
+alertas, que siguen en el de cada hora. Medir no basta, porque el contador
+avisaría tarde, así que el cron (`src/services/paymentsCron.ts`) **reserva antes
+de gastar** (`src/services/cronBudget.ts`):
+
+- **Umbral preventivo de 40**, en D1 y en peticiones externas. El margen hasta 50
+  absorbe una estimación que se quede corta; pasar de 40 queda en el registro
+  como `cron_pagos_sobre_umbral` y en la parte 2 abre una alerta.
+- **Admisión.** Cada unidad de trabajo (conciliar un pedido, y cancelarlo si toca)
+  arranca solo si cabe entera bajo 40: lo consumido, más su costo estimado, más
+  las reservas de lo que falta (recordatorios, el outbox con 3 correos como
+  mínimo y el cierre, que incluye el correo de una alerta crítica).
+- **Costo estimado** de cada tipo de operación: el mayor entre un valor
+  conservador y el máximo observado en los últimos 7 días (`cron_runs.costs`), y
+  sube en la misma ejecución si una unidad costó más.
+- **Topes:** 25 peticiones a Mercado Pago (`MAX_MP_REQUESTS`) y 16 pedidos
+  (`MAX_RECONCILE_ITEMS`) por ejecución. Cada pedido gasta dos y aparta una más por si
+  hay que cerrar su orden: son 12 pedidos, u 8 si hubiera que cerrarlas todas.
+- **El consumo se cuenta, no se supone.** El `env` del cron envuelve la base: cada
+  llamada y cada lote suma, también las del outbox. Las peticiones externas las
+  cuenta quien llama, justo antes de `fetch`.
+
+**Reparto entre categorías.** Lo vencido se lee en una consulta, hasta 16 por
+categoría, y un pedido cuenta en su categoría más urgente. Primera pasada, por
+turnos: `en_curso` hasta 4, `incierto` 2, `cierre` 2, reembolsos 2 y rutina 2 (con
+la vigilancia, por fecha). Segunda pasada: lo que lleva más de 2 horas vencido, el
+más viejo primero, y después el resto por prioridad. Dentro de cada categoría, el
+que venció primero. El outbox corre siempre.
+
+**Registro (`cron_runs`).** Cada ejecución deja lo que consumió (consultas,
+sentencias, peticiones a Mercado Pago y a Resend), los errores, el costo máximo
+por operación, el consumo por paso, y por categoría lo vencido, lo procesado y lo
+postergado con su razón (`presupuesto_d1`, `presupuesto_http`, `tope_registros`,
+`tope_mp`). Al terminar guarda también cuántos quedaron vencidos por categoría y
+el atraso del más antiguo: con eso la parte 2 alerta si algo se acumula. Se
+guardan 30 días.
+
+```bash
+npx wrangler d1 execute flormorado-orders --local --command "SELECT started_at, d1_queries, mp_requests, resend_requests, items, backlog FROM cron_runs ORDER BY id DESC LIMIT 5"
+```
+
+Lo que no cabe espera 15 minutos. El webhook y el regreso del comprador confirman
+casi todos los pagos antes de que el cron los mire.
+
+## Pruebas en local (sandbox)
+
+Mercado Pago no tiene un servidor de pruebas aparte: se prueba con **cuentas de
+prueba** (una vendedora y una compradora de Colombia), contra la API real y con
+dinero falso.
+
+1. En `.dev.vars`:
+   - `MP_ACCESS_TOKEN`: el **Access Token** de las credenciales de producción de
+     **la vendedora de prueba** (unos 70 caracteres). No la Public Key, que también
+     empieza por `APP_USR-` pero es un UUID (44 caracteres): con ella Mercado Pago
+     responde `403 PA_UNAUTHORIZED_RESULT_FROM_POLICIES`.
+   - `STORE_BASE_URL=http://localhost:4321`.
+   - `ALLOWED_ORIGINS=http://localhost:4321` (o el puerto en que corra la tienda).
+2. `npm start` aquí y la tienda apuntando a `http://localhost:8787`.
+3. Compra con Mercado Pago y paga como la compradora de prueba. El **nombre del
+   titular** de la tarjeta de prueba decide el resultado: `APRO` aprueba y
+   `OTHE` lo rechaza. `CONT` lo deja pendiente, en revisión. Con la sesión de la
+   vendedora la página deja agregar la tarjeta, pero el botón «Pagar» no se habilita
+   y no dice por qué: sería pagarse a sí misma.
+4. **Volver a la tienda.** En local la orden no lleva URLs de regreso (Mercado Pago
+   no acepta las que no son https), así que abre tú
+   `http://localhost:4321/checkout/pago` en la misma pestaña, y la página consulta
+   la orden.
+5. **El webhook no llega a localhost.** No hace falta: el regreso y el cron
+   confirman igual. Para disparar el cron de pagos, con `npm start` corriendo, abre
+   `http://localhost:8787/cdn-cgi/local/scheduled?cron=*/15+*+*+*+*`. Sin `?cron=`
+   corre el del resumen. El webhook se prueba en producción con «Simular
+   notificación» de «Tus integraciones».
+
+**Probar con URLs de regreso.** En local la orden va sin ellas, y en producción sí
+las lleva, así que hay cosas que solo se ven con ellas. Para probarlas, cambia por un
+rato `STORE_BASE_URL=https://flormoradocafe.com` en `.dev.vars`, reinicia `npm start` y
+crea un pedido nuevo. Al terminar, Mercado Pago te lleva a la tienda publicada; el
+estado del pedido consúltalo en local, con `GET /orders/:id/pago`. Después devuelve el
+valor a `http://localhost:4321`.
+
+Para probar el vencimiento sin esperar 26 horas, corre hacia atrás las fechas del
+pedido en tu D1 local. El cron solo toma lo que tiene la revisión vencida, así que
+también hay que dejarle el cierre en el pasado:
+
+```bash
+npx wrangler d1 execute flormorado-orders --local --command "UPDATE orders SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-27 hours'), mp_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-3 hours'), mp_next_check_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hours'), mp_check_kind = 'cierre' WHERE id = 'FM-…'"
+```
+
+Para que el cron revise ya un pedido cerrado (por ejemplo, después de reembolsarlo
+en Mercado Pago), adelanta su vigilancia:
+
+```bash
+npx wrangler d1 execute flormorado-orders --local --command "UPDATE orders SET mp_audit_next_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 'FM-…'"
+```
+
+Para ver los correos pendientes:
+
+```bash
+npx wrangler d1 execute flormorado-orders --local --command "SELECT kind, ref, status, attempts, last_error FROM outbox ORDER BY id DESC LIMIT 10"
+```
+
+## Pruebas funcionales pendientes
+
+Se hacen cuando esté el frontend (Tanda B), antes de mezclar. Las hace Iván.
+
+- [ ] **Contraentrega y BRE-B siguen igual.** Un pedido de cada uno desde la tienda,
+      con su correo y en el resumen. Es la más importante: la `0014` reconstruye
+      `orders`, y desde que se aplicó en local (2026-12-18) solo se han creado pedidos de
+      Mercado Pago.
+- [ ] **Estados desde el panel.** Llevar esos dos pedidos hasta «Entregado» y revisar el
+      historial.
+- [ ] **Cancelar desde el panel un pedido de Mercado Pago sin pagar.** Su `pagoUrl` debe
+      dejar de cobrar.
+- [ ] **Cancelar desde el panel uno ya pagado** (`FM-20261221-002`). Su total queda por
+      devolver y la orden se cierra. No sale aviso, porque lo canceló el negocio.
+- [ ] **Bancolombia y PSE**, un pedido nuevo para cada uno, de lunes a viernes entre 7:00
+      y 18:00 y con URLs de regreso (ver la lista siguiente).
+
+## Pendiente de confirmar en el sandbox
+
+Lo primero, antes que todo lo demás:
+
+- [x] **Que la API de Orders cree la orden en Colombia** (2026-12-18). Con el
+      cuerpo que arma `buildOrderRequest` y el token de una vendedora de prueba
+      respondió `created`, con `country_code: COL`, `currency: COP` y un
+      `checkout_url`. Las órdenes de prueba empiezan por `ORDTST`.
+- [x] **Que la página de pago ofrezca PSE y tarjetas** (2026-12-18). Ofrece
+      tarjetas guardadas, «Nueva tarjeta» (crédito, débito o prepaga), PSE y
+      **«Transferencia con Bancolombia»**. No aparecen efectivo ni cajero, así que
+      `not_allowed_types` funciona. Orders queda confirmado; el parche de
+      Preferences ya no hace falta.
+- [x] **«Transferencia con Bancolombia» se deja** (decisión del negocio,
+      2026-12-18): como PSE, el cliente la autoriza en su banco, y no es el caso
+      de Efecty, que puede tardar días.
+- [ ] **«Transferencia con Bancolombia» no se ha podido probar.** En
+      `FM-20261221-005` dio el mismo error que PSE y no registró ningún pago
+      (2026-12-21, pasadas las 9 p. m.). Según la
+      [documentación del Botón Bancolombia](https://www.mercadopago.com.co/developers/es/docs/checkout-api-payments/integration-configuration/bancolombia-button),
+      su sandbox solo atiende de lunes a viernes, de 7:00 a 18:00, y exige una URL de
+      regreso, que en local no va. Repetir en ese horario y con URLs de regreso (ver
+      «Probar con URLs de regreso»).
+- [ ] **El `id`, el tipo y la duración de esa transferencia.** La misma página la
+      nombra `boton_bancolombia`, de tipo `bank_transfer`, y dice que un pago sin
+      autorizar vence a los 12 minutos. Falta verlo en Checkout Pro. Con ese tipo,
+      los avisos la nombran «transferencia bancaria (<id>)».
+
+Después:
+
+- [ ] Que la firma del webhook valide con «Simular notificación», y con qué tópico
+      llega (`order` u `orders_v2`).
+- [x] Que `expiration_time` acepte una duración en horas y minutos: `PT23H59M`
+      se acepta y vuelve igual (2026-12-18).
+- [ ] Que la orden venza a la hora esperada, y en qué estado queda (`canceled` o
+      `expired`).
+- [x] Que `total_amount` y `unit_price` en pesos sin decimales (`"45000"`) se
+      acepten (2026-12-18).
+- [x] Que una misma `X-Idempotency-Key` devuelva la misma orden (2026-12-18):
+      dos creaciones con la misma llave trajeron el mismo `id`.
+- [ ] **Un pago aprobado puede no llegar a la orden** (2026-12-21). Pasó en los cuatro
+      pedidos pagados ese día: `FM-20261221-001` (rechazo con `CONT` y reintento con
+      `APRO`), `-002` y `-003` (`APRO` al primer intento) y `-006` (dos rechazos y
+      `APRO`, con URLs de regreso). La orden siguió en
+      `created`, sin `transactions` y con el mismo `last_updated_date`; en
+      `FM-20261218-001` cambió en el mismo segundo del pago, con las mismas
+      credenciales. La diferencia que se ve: solo el pago que sí llegó lleva en
+      `point_of_interaction.references` un `ORDER_MP` con el id de la orden. **El
+      backend ya no depende de eso** (ver «La orden y sus pagos»): `-001` y `-002`
+      quedaron en `pago_confirmado`, con un correo cada uno, aunque su orden sigue en
+      `created`. Falta saber la causa y ver si en producción también pasa
+      (`pago_mp_fuera_de_la_orden`).
+- [x] **`capture_mode` no es la causa** (2026-12-21). Hasta ese día se mandaba
+      `automatic`; la referencia de Mercado Pago dice que en Checkout Pro siempre es
+      `automatic_async`. `FM-20261221-003` se pagó con el valor nuevo y, cinco
+      minutos después, su orden seguía en `created`. Se deja el documentado.
+- [x] **Una tarjeta puede quedar pendiente** (2026-12-21). Con `automatic` los pagos
+      se creaban con `binary_mode: true` (se aprueban o se rechazan) y `CONT`
+      terminaba rechazado. Con `automatic_async` llegan con `binary_mode: false`, y
+      `CONT` (`FM-20261221-004`) quedó en `in_process`/`pending_contingency`, con
+      `date_of_expiration` a tres días. La búsqueda lo muestra; la orden no, y sigue en
+      `created`. El backend lo trata como un PSE en curso: no ofrece otro enlace, no
+      cancela y avisa al negocio a las 48 horas.
+- [ ] En qué estado queda un pago con tarjeta en revisión cuando pasa su
+      `date_of_expiration`. Si termina rechazado o cancelado, el cron cancela el
+      pedido en la revisión siguiente.
+- [x] **Un pago rechazado se puede reintentar aunque la orden lleve URLs de
+      regreso** (2026-12-21). Mercado Pago la devuelve con
+      `config.online.retries.allowed: false`, que no pedimos, pero no cierra la orden:
+      `FM-20261221-006` tuvo dos rechazos con `OTHE` y después aprobó con `APRO`, todo
+      en la misma orden.
+- [x] **Pedido abandonado y pago tardío** (2026-12-21), con las fechas de
+      `FM-20261221-005` corridas 27 horas. El cron lo canceló sin pagos registrados.
+      Después se pagó con `APRO` en el mismo enlace: cancelar aquí no cierra la orden en
+      Mercado Pago, que aceptó el pago porque para ella no habían pasado las 24 horas.
+      La vigilancia lo encontró: el pedido siguió `cancelado`, sin `paid_at` ni
+      confirmación al cliente, con $52.000 adeudados (`pedido_cancelado`) y un solo
+      correo de reembolso pendiente al negocio.
+- [x] **El mismo enlace acepta más de un pago** (2026-12-21). Con el pago de
+      `FM-20261221-005` ya reembolsado, su enlace cobró otra vez (196774909852). Como la
+      orden sigue en `created`, para Mercado Pago nadie ha pagado: un pedido pagado
+      podría cobrarse dos veces desde un enlace que quedó abierto.
+- [x] **Cerrar la orden evita el segundo cobro** (2026-12-21).
+      `POST /v1/orders/{id}/cancel` deja en `canceled` una orden en `created`, y su
+      enlace responde «No se puede continuar con este pago». La de `FM-20261221-005` se
+      cerró con un pago aprobado que no le había llegado (196774909852), y el pago
+      siguió aprobado por $52.000, sin reembolsos.
+- [x] **Un pago cuya orden ya está cerrada se puede reembolsar desde el panel**
+      (2026-12-21). La operación 196774909852, el segundo cobro de `FM-20261221-005`,
+      quedó registrada como $52.000 por devolver, con un solo correo al negocio. Se
+      reembolsó entera con la orden en `canceled` y el cron siguiente dejó la deuda en
+      cero. Es el caso de todo pedido pagado desde que se cierra la orden.
+- [x] **El cron cierra la orden de un pedido ya pagado** (2026-12-21). La de
+      `FM-20261221-006`, pagada antes de este cambio, pasó a `canceled` en su revisión de
+      rutina.
+- [ ] **PSE no se ha podido probar: el sandbox no entrega la página del banco**
+      (2026-12-21). En `FM-20261221-005`, al escoger el banco, Mercado Pago mostró
+      «No pudimos procesar tu pago» y no registró ningún pago. Por la API directa
+      falla también, con el cuerpo de su documentación, URL de regreso `https` y tres
+      bancos (`1051`, `1007`, `1009`): ninguno entregó la URL del banco, y los que
+      terminaron quedaron en `processing_error`. Con `localhost` como regreso falla de
+      inmediato, y sin URL la API no lo acepta. Otro equipo
+      [reportó lo mismo](https://github.com/PurosBrothers/Kit-Pagos-Colombia---Tesis/pull/155)
+      en octubre de 2026 y le funcionó con otra aplicación de la misma vendedora de
+      prueba. Probarlo así, o con una compra real pequeña en producción antes de
+      ofrecerlo.
+- [ ] **Cómo reporta PSE un pago pendiente**, en la orden (`action_required`/
+      `waiting_transfer` o `processing`) y en la búsqueda de pagos (`pending` o
+      `in_process`), y qué pasa a los 20 minutos. Mientras aparezca en cualquiera de
+      las dos, el cron no cancela; hay que ver que aparezca. En la orden, el
+      `reference_id` de PSE llegó con un código que no es el número de operación.
+- [ ] Si un pago con PSE se puede reembolsar y cómo queda la orden.
+- [ ] Si la compradora necesita cuenta de Mercado Pago para pagar, y el monto
+      mínimo en COP.
+- [x] **`auto_return` devuelve al comprador** a `/checkout/pago` con el pago aprobado
+      (2026-12-21, `FM-20261221-006`). Mercado Pago conserva `pedido` y `llave` y agrega
+      los suyos (`status`, `payment_id`, `external_reference`…). La página no debe
+      creerles, porque cualquiera los puede escribir: el estado sale de
+      `GET /orders/:id/pago`.
+- [x] Que `api.mercadopago.com` pase por Netskope desde `wrangler dev`: el Worker
+      local crea la orden y la consulta sin problema (2026-12-18).
+- [x] **Cómo se reporta un reembolso parcial** (2026-12-21). Se devolvieron $20.000 de
+      los $52.000 de `FM-20261221-003` desde el panel de la vendedora. En la búsqueda,
+      el pago sigue en `approved` con detalle `partially_refunded`,
+      `transaction_amount_refunded: 20000` y un `date_last_updated` nuevo. La orden no
+      muestra nada y sigue en `created`: lo reembolsado se lee solo de la búsqueda. El
+      pedido siguió en `pago_confirmado` y el pago quedó `realizado` / `excedido`,
+      porque nadie había registrado que se debía.
+- [x] **Cómo se reporta un reembolso total** (2026-12-21). El pago de
+      `FM-20261221-005` pasó a `refunded`, con `transaction_amount_refunded: 52000`, y el
+      caso, de `abierto` a `resuelto`.
+- [x] **Dos reembolsos parciales del mismo pago llegan acumulados** (2026-12-21). A los
+      $20.000 de `FM-20261221-003` se sumaron otros $5.000: el pago quedó con
+      `transaction_amount_refunded: 25000` y dos entradas en `refunds`, y la base guardó
+      $25.000, no la suma de las dos lecturas. El pedido siguió en `pago_confirmado`.
+- [ ] **Contracargos y reclamos.** Qué estado toma el pago y la orden ante un
+      contracargo o un reclamo, y si llega un aviso del webhook. Hoy aparece
+      como `pago_aplicado_cambio`.
+- [ ] **Avisos de pagos.** Que Mercado Pago mande el tópico `payment` para un pago de
+      Checkout Pro con Orders, llegue o no a la orden, y que su firma valide.
+- [x] **Qué fecha se mueve** (2026-12-21). El `last_updated_date` de la orden no cambia
+      con un pago ni con un reembolso que no le llegan; el `date_last_updated` del pago
+      sí. Por eso la fecha de la respuesta es la más nueva de las dos.

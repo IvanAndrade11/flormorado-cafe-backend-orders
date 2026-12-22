@@ -27,13 +27,14 @@
 
 El checkout del frontend recolectaba toda la información de un pedido (contacto, entrega y método de pago) pero no tenía a dónde enviarla: al confirmar, el pedido no se guardaba ni se notificaba a nadie. Este servicio cierra ese ciclo.
 
-Los dos métodos de pago del negocio —**contraentrega** y **llave BRE-B**— no requieren cobro en línea, así que aquí no hay pasarela de pago. Lo que hace el servicio es:
+El negocio cobra de tres formas: **contraentrega**, **llave BRE-B** y, desde `FMC-0049`, **tarjeta, PSE o Transferencia con Bancolombia, con Mercado Pago**. Las dos primeras no tienen cobro en línea; la tercera se paga en la página de Mercado Pago, así que los datos de la tarjeta nunca pasan por este servicio. Lo que hace el servicio es:
 
 - **Recibir y validar** el pedido. El total se recalcula con los precios del catálogo que publica la tienda en `/catalogo.json`, nunca con los que manda el navegador, y se rechazan productos agotados o carritos con precios viejos.
 - **Guardarlo** en D1 antes de intentar cualquier notificación, para que un fallo de correo nunca signifique un pedido perdido.
 - **Registrar al cliente** en una ficha por su documento, con su consentimiento vigente para recibir novedades.
 - **Ligar el pedido a la cuenta del cliente**, si la tiene: una cuenta es un correo verificado con un código, sin contraseña.
 - **Indicar cómo pagar** por BRE-B: la llave y el titular de la empresa van en la respuesta y en el correo.
+- **Cobrar con Mercado Pago** (`FMC-0049`, Checkout Pro vía Orders API): abre una sola orden de pago por pedido, confirma el pago por el webhook, el regreso del comprador o el cron, cancela a las 26 horas el pedido que nunca se pagó sin tocar uno con un PSE en curso, y lleva el rastro de los reembolsos, que se hacen a mano en Mercado Pago, como movimientos que no se editan. El cron de pagos revisa solo lo que le toca, con un calendario por pedido y un presupuesto que no pasa de los límites del plan gratuito. Los correos que dependen del pago salen por un outbox con reintentos. Detalle en [`docs/mercadoPago.md`](docs/mercadoPago.md).
 - **Notificar** al cliente por correo y al negocio con un resumen cada hora, de 8am a 8pm.
 - **Recibir mensajes de contacto** del formulario de la página de contacto, guardarlos y reenviarlos al correo del negocio, con el correo del cliente como `reply-to`.
 - **Exponer el panel de control** (`/admin/*`): pedidos, clientes y mensajes de contacto en JSON, protegidos por clave, para que el frontend los muestre en tablas.
@@ -54,6 +55,8 @@ El plan completo, con el avance por paso, vive en el [plan de trabajo](https://c
 | 6    | Clientes y pago con BRE-B (`FMC-0017`)         | ✅ Completa — llave y QR definitivos (`FMC-0026`) |
 | 7    | Canal de WhatsApp por la API de Meta (`FMC-0024`) | 🚫 Descartado — Meta no aprobó la verificación del negocio |
 | 8    | Endurecimiento: límite de tasa, Turnstile y alertas (`FMC-0021`) | 🔨 En curso |
+
+Pago con tarjeta, PSE o Bancolombia por Mercado Pago (`FMC-0049`): 🔨 en curso. La primera entrega cubre las compras sueltas; la segunda, la suscripción mensual.
 
 Fuera del plan por fases: el endpoint `POST /contact` (`FMC-0019`), que guarda y reenvía los mensajes del formulario de contacto del frontend al correo del negocio. ✅ Completo.
 
@@ -85,12 +88,12 @@ Servicio HTTP en capas separadas por responsabilidad, siguiendo la misma organiz
 
 ```
 src/
-├── index.ts          → app de Hono, CORS y cron del resumen
+├── index.ts          → app de Hono, CORS y crons (resumen y alertas cada hora; pagos cada 15 min)
 ├── middleware/        → adminAuth (clave del panel) y rateLimit (límite por IP)
-├── routes/            → health, orders, contact, admin*
+├── routes/            → health, orders, contact, account, admin*, webhooks
 ├── schemas/           → validación Zod del pedido, el contacto, el catálogo y el panel
-├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile
-├── templates/         → correo al cliente, aviso de contacto y resumen al negocio
+├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile, mercadoPago (API de Orders), mpOrders (pagos de pedidos), mpRefunds (reembolsos), mpSchedule (calendario de conciliación), paymentsCron y cronBudget (cron de pagos y su presupuesto), outbox y paymentEmails (correos con reintento)
+├── templates/         → correo al cliente, aviso de contacto, resumen y avisos al negocio
 ├── types/             → bindings del Worker
 └── utils/constants/   → ciudades, estados, reglas de precio
 migrations/            → esquema de D1, una migración por cambio
@@ -154,7 +157,7 @@ El endpoint queda expuesto en internet, así que esta capa evita que alguien lo 
 
 **Dependencias.** `npm audit` se revisa periódicamente; las vulnerabilidades con parche disponible se resuelven con `npm update`/`npm audit fix` dentro del rango ya declarado en `package.json` (último paso, `FMC-0030`: `zod` por agotamiento de memoria validando colecciones sobredimensionadas, CVSS 7.5, y `hono` por un bypass de middleware en `serveStatic` que este servicio no usa). Lo que queda tras `npm audit fix` sin `--force` son vulnerabilidades moderadas en herramientas de desarrollo (cadena de ESLint/typescript-eslint), que nunca llegan al Worker desplegado.
 
-**Alerta de notificaciones fallidas.** El cron de cada hora, además del resumen de pedidos, revisa pedidos y mensajes cuyo correo falló, o que llevan más de 30 minutos en `pendiente` —el envío corre en segundo plano y un Worker cortado deja el estado sin actualizar—, y manda **un solo correo** al negocio con la lista. `failure_alerted` (migración `0007`) evita repetir el aviso y solo se marca cuando el correo salió: si el fallo es de Resend, el aviso se reintenta la hora siguiente. Las filas anteriores a la migración se dan por avisadas. En el panel, la lista de pedidos y la de mensajes marcan esos casos con «Notificación fallida».
+**Alerta de notificaciones fallidas.** El cron de cada hora, además del resumen de pedidos, revisa pedidos y mensajes cuyo correo falló, o que llevan más de 30 minutos en `pendiente` —el envío corre en segundo plano y un Worker cortado deja el estado sin actualizar—, y manda **un solo correo** al negocio con la lista. Desde `FMC-0049` incluye también los avisos de Mercado Pago al negocio que el outbox dio por fallidos tras 5 intentos; una confirmación de pago que se está reintentando dice `reintentando: …` y no alerta hasta agotar los intentos. `failure_alerted` (migración `0007`) evita repetir el aviso y solo se marca cuando el correo salió: si el fallo es de Resend, el aviso se reintenta la hora siguiente. Las filas anteriores a la migración se dan por avisadas. En el panel, la lista de pedidos y la de mensajes marcan esos casos con «Notificación fallida».
 
 ---
 
@@ -196,6 +199,9 @@ Los **secretos** viven en el almacén de Cloudflare y se cargan con `npx wrangle
 | `ADMIN_PASSWORD`           | Secreto  | Clave del panel de pedidos — fase 4                     |
 | `TURNSTILE_SECRET_KEY`     | Secreto  | Secreto del widget de Turnstile — fase 8. Opcional: sin él no se exige el token |
 | `CUSTOMER_SESSION_SECRET`  | Secreto  | Firma el token de sesión de cuentas de cliente (`FMC-0048`). No cambia en `FMC-0053`: las sesiones abiertas siguen sirviendo |
+| `MP_ACCESS_TOKEN`          | Secreto  | Access token de Mercado Pago (`FMC-0049`). Opcional: sin él, pagar con Mercado Pago responde `503` y nada más cambia |
+| `MP_WEBHOOK_SECRET`        | Secreto  | Clave secreta de los webhooks de Mercado Pago. Opcional: sin ella se ignoran los avisos y confirman el regreso del comprador y el cron |
+| `STORE_BASE_URL`           | Variable | Origen de la tienda, a donde vuelve el comprador desde Mercado Pago. En local, `http://localhost:4321` en `.dev.vars` |
 | `ORDER_IP_LIMITER`, `ORDER_EMAIL_LIMITER`, `CONTACT_IP_LIMITER`, `ADMIN_IP_LIMITER`, `ACCOUNT_IP_LIMITER`, `ACCOUNT_EMAIL_LIMITER` | Binding | Limitadores de tasa de `wrangler.toml` (`[[ratelimits]]`) — fase 8 y `FMC-0048` |
 
 ---
@@ -227,9 +233,11 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | ------ | --------- | --------------------------------------------------------------- |
 | `GET`  | `/health` | Verifica que el servicio está arriba. Abierto a cualquier origen |
 | `POST` | `/orders` | Crea un pedido. Solo acepta llamadas desde los orígenes autorizados. Con `Authorization: Bearer <token>` de una cuenta, el pedido queda en esa cuenta; un token inválido se ignora y el pedido se crea igual |
+| `GET`  | `/orders/:id/pago?llave=<idempotencyKey>` | Estado del pago de un pedido de Mercado Pago, para la página a la que vuelve el comprador: `{pedido, estado, estadoPago, total, pagoUrl, pagoVence}`. `estadoPago` es `aprobado`, `pendiente`, `rechazado` o `sin_pago`; `pagoUrl` trae el enlace de la misma orden para reintentar cuando aplica (`null` si Mercado Pago no respondió completo, porque el pedido podría estar pagado), y `pagoVence` hasta cuándo se puede empezar a pagar. Consulta a Mercado Pago mientras el pedido siga sin pagar. Con otra llave o un pedido de otro método responde `404` |
+| `POST` | `/webhooks/mercadopago` | Avisos de Mercado Pago sobre órdenes (tópico `order`) y pagos (tópico `payment`). Verifica la firma y responde siempre `200`; lo demás se consulta en segundo plano. Sin CORS: llama el servidor de Mercado Pago |
 | `POST` | `/contact` | Guarda y reenvía un mensaje del formulario de contacto al correo del negocio. Devuelve `radicado` y `fecha`, que la Ley 1480 exige entregarle al cliente por cada PQR. Solo acepta llamadas desde los orígenes autorizados |
-| `GET`  | `/admin/orders` | Lista pedidos (`limit`, `offset`, `status` y `q`, que busca por número de pedido, documento, celular, correo o nombre completo). Requiere `Authorization: Bearer <ADMIN_PASSWORD>` |
-| `GET`  | `/admin/orders/:id` | Detalle de un pedido: productos, historial de estado y notificaciones |
+| `GET`  | `/admin/orders` | Lista pedidos (`limit`, `offset`, `status`, `reembolso` y `q`, que busca por número de pedido, documento, celular, correo o nombre completo). `reembolso` es la situación del reembolso de algún pago: `abierto`, `por_verificar`, `resuelto` o `excedido`. Cada fila trae `refunds_pending`. Requiere `Authorization: Bearer <ADMIN_PASSWORD>` |
+| `GET`  | `/admin/orders/:id` | Detalle de un pedido: productos, historial de estado y notificaciones; en Mercado Pago, además, `payments` (con su reembolso derivado), `refundMovements` y `refundHistory` |
 | `PATCH` | `/admin/orders/:id/status` | Cambia el estado del pedido, validando la transición según el método de pago |
 | `GET`  | `/admin/customers` | Lista fichas con pedidos y total comprado calculados desde `orders` (`limit`, `offset`, `marketing` = `1` autorizadas o `0` de baja, y `q`, que busca por nombre completo, documento, y cualquier celular o correo usado en sus pedidos o en sus cuentas) |
 | `GET`  | `/admin/customers/:id` | Detalle de una ficha: sus datos, su historial de pedidos con lo que respondió en la casilla de novedades (prueba del consentimiento), los `celulares` y `correos` que ha usado y las `cuentas` que hicieron sus pedidos, con sus correos anteriores |
@@ -253,13 +261,14 @@ Respuestas de `POST /orders`:
 
 | Código | Cuándo                                                                                   |
 | ------ | ---------------------------------------------------------------------------------------- |
-| `201`  | Pedido creado. Incluye `orderId`, `total` y, si paga por BRE-B, `instruccionesPago`      |
+| `201`  | Pedido creado. Incluye `orderId`, `total` y, si paga por BRE-B, `instruccionesPago`; si paga con Mercado Pago, `pagoUrl` (`null` si la pasarela no respondió) |
 | `200`  | La llave de idempotencia ya creó un pedido: se devuelve ese mismo, con `yaExistia: true` |
 | `400`  | Datos inválidos, con el detalle por campo                                                |
 | `403`  | Turnstile rechazó el token (o no llegó y es obligatorio): `verificacion_fallida`         |
 | `409`  | Carrito desactualizado: producto agotado, inexistente o con precio distinto              |
 | `413`  | El cuerpo pesa más de 32 KB                                                              |
 | `429`  | Demasiadas peticiones desde la misma IP o para el mismo correo. Lleva `Retry-After: 60`  |
+| `503`  | `pasarela_no_disponible` (Mercado Pago sin configurar), `catalogo_no_disponible` (Mercado Pago no cobra sin precios verificados) o `no_se_pudo_registrar` |
 
 Respuestas de `POST /contact`:
 
@@ -302,9 +311,10 @@ El CI despliega solo: cada push a `main` corre los 5 checks y, si pasan, **aplic
 - Si las migraciones fallan, el Worker no se publica y producción sigue con el código anterior.
 - El token `CLOUDFLARE_API_TOKEN` necesita permiso de **D1: Edit** además de los de Workers.
 - Cada migración debe ser **aditiva** (tablas nuevas, columnas que aceptan nulo): entre la migración y el deploy hay unos segundos en los que el código anterior corre contra el esquema nuevo.
-- **Excepción única: `0012_customer_identity` (`FMC-0053`)** reconstruye `customers` con el documento como llave. Se autorizó porque producción solo tenía datos de prueba; en esos segundos un pedido con el código anterior falla. No es un precedente.
+- **Excepciones: `0012_customer_identity` (`FMC-0053`)** reconstruye `customers` con el documento como llave, y **`0014_mercado_pago` (`FMC-0049`)** reconstruye `orders` para sumar `mercado_pago` a su CHECK (y crea, aditivas, `mp_payments`, `refund_movements`, `mp_refund_history`, `outbox`, `cron_runs` y `alerts`). Las dos se autorizaron porque producción solo tenía datos de prueba, y antes de mezclar la `0014` se toma un marcador de D1 Time Travel. En la `0012`, un pedido con el código anterior falla en esos segundos; la `0014` sí aguanta, porque el código anterior no nombra ninguna columna que sale. No son un precedente: con datos reales, un cambio así se hace en dos pasos.
 - **`FMC-0053` se mezcla aquí primero y la tienda se despliega después.** La tienda anterior funciona con este backend (`/register` es alias de `/login` y las respuestas conservan su forma), pero la nueva necesita el encabezado `Authorization` en `/orders` y las rutas de cambio de correo.
 - **`FMC-0054` va al revés: primero se despliega la tienda y después se mezcla aquí.** Este backend lee el catálogo de `/catalogo.json`, que publica la tienda; si se mezcla antes, los pedidos entran sin precio verificado hasta el deploy de la tienda. Unos días después de confirmar que los pedidos entran con precio verificado, se borran el secreto `CONFIGCAT_SDK_KEY` y el flag `storeProducts` de ConfigCat.
+- **`FMC-0049` se mezcla aquí primero, sin los secretos de Mercado Pago.** Así el pago con Mercado Pago queda apagado (`503`) aunque el código esté publicado, y la tienda anterior no lo ofrece. Después: secretos, webhook en «Tus integraciones» (eventos **Order** y **Pagos**), deploy de la tienda y encender su flag. El mismo merge suma el cron de pagos (`*/15 * * * *`) en `wrangler.toml`. Pasos en [`docs/mercadoPago.md`](docs/mercadoPago.md).
 
 ---
 
