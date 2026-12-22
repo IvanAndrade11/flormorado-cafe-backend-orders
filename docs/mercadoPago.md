@@ -234,8 +234,8 @@ revierte**. Cuando un reembolso queda resuelto, la vigilancia vuelve a empezar.
 Incidencias que puede dejar una consulta (`mp_anomaly`): `monto_invalido`,
 `monto_no_coincide` (la orden pagada no es por el total), `respuesta_cambiante`,
 `reembolso_retrocede` (lo reembolsado bajó) y `pago_aplicado_cambio` (el pago que
-confirmó el pedido dejó de estar aprobado, o ya no aparece). El módulo de alertas
-de la parte 2 las muestra en el panel.
+confirmó el pedido dejó de estar aprobado, o ya no aparece). Cada una abre una
+alerta en el panel (ver [Alertas](#alertas)).
 
 ### Correos: outbox
 
@@ -255,12 +255,13 @@ un cambio que no ocurrió.
   cualquier pedido; mientras se reintenta dice `reintentando: …` y no alerta. Si es
   un aviso al negocio, la alerta lo trae en su propia sección.
 
-| Tipo                     | A quién | Cuándo                                                      |
-| ------------------------ | ------- | ----------------------------------------------------------- |
-| `confirmacion_pago`      | Cliente | Al confirmarse el pago                                      |
-| `reembolso_pendiente`    | Negocio | Cobro doble, o pago aprobado en un pedido cancelado         |
-| `recordatorio_reembolso` | Negocio | Un reembolso lleva más de 3 días abierto (una vez por pago) |
-| `pago_atascado`          | Negocio | Un pago lleva más de 48 horas en curso (una vez por pedido) |
+| Tipo                     | A quién | Cuándo                                                                      |
+| ------------------------ | ------- | --------------------------------------------------------------------------- |
+| `confirmacion_pago`      | Cliente | Al confirmarse el pago                                                      |
+| `reembolso_pendiente`    | Negocio | Cobro doble, o pago aprobado en un pedido cancelado                         |
+| `recordatorio_reembolso` | Negocio | Un reembolso lleva más de 3 días abierto (una vez por cada vez que se abre) |
+| `pago_atascado`          | Negocio | Un pago lleva más de 48 horas en curso (una vez por pedido)                 |
+| `alerta_critica`         | Negocio | Se abre una alerta crítica (una vez por incidencia)                         |
 
 Los avisos de reembolso se arman al enviarse: el recordatorio dice lo que **falta**
 por devolver, no lo que se debía al principio.
@@ -325,16 +326,44 @@ El reembolso adeudado lo abre el sistema, una vez por motivo y por pago:
 - entra un pago aprobado en un pedido cancelado (`pedido_cancelado`);
 - el negocio cancela un pedido ya pagado (`pedido_cancelado`).
 
+Y lo abre el negocio, por el total o por una parte, cuando lo pide el cliente
+(`solicitud_cliente`).
+
 Si después el negocio corrige lo adeudado, la corrección se respeta y no se vuelve
-a abrir. Un reembolso abierto se verifica contra Mercado Pago cada 6 horas; uno
-declarado, a la hora y después cada 6.
+a abrir. Un reembolso que se vuelve a abrir después de resuelto estrena motivo y fecha,
+y con ella su recordatorio. Uno abierto se verifica contra Mercado Pago cada 6 horas; uno
+declarado, de inmediato, a la hora y después cada 6.
 
 Mercado Pago permite reembolsar hasta 180 días después de aprobado el pago.
 
-**Pendiente para la parte 2:** las rutas para que el negocio registre movimientos
-(devuelto fuera, condonado, declarado, intento fallido y correcciones) y
-`solicitud_cliente`. Mientras tanto la marca manual de la Tanda A
-(`PATCH …/refund`) salió: escribía el estado a mano, que ahora se deriva.
+### Registrar un movimiento
+
+`POST /admin/orders/:id/payments/:paymentId/movements` (`src/services/refundMovements.ts`).
+Es un `POST` porque siempre agrega una fila.
+
+| Cuerpo                                  | Nota        | Qué hace                                                                          |
+| --------------------------------------- | ----------- | --------------------------------------------------------------------------------- |
+| `{tipo: "adeudado", monto}`             | Opcional    | Abre un reembolso que pidió el cliente                                            |
+| `{tipo: "declarado_mp", monto}`         | Opcional    | «Ya lo reembolsé en Mercado Pago». No cierra nada: se va a verificar de inmediato |
+| `{tipo: "devuelto_fuera", monto, nota}` | Obligatoria | Devuelto por otro medio. La nota lleva el medio y el comprobante                  |
+| `{tipo: "condonado", monto, nota}`      | Obligatoria | Se acordó no devolverlo. La nota dice por qué                                     |
+| `{tipo: "intento_fallido", nota}`       | Obligatoria | Constancia, sin monto                                                             |
+| `{corrige: <id>, monto, nota}`          | Obligatoria | Corrige un movimiento. El monto lleva signo y la clase sale del original          |
+
+- **`version` va siempre:** es el `mp_state_stamp` del pedido que el panel tenía a la
+  vista. Si cambió, no se escribe nada y responde `409 pedido_cambio`. Un doble clic no
+  registra dos veces la misma devolución, y nadie decide sobre cifras que ya cambiaron.
+- **Contra el doble conteo:** si el movimiento deja el **saldo proyectado** bajo cero,
+  responde `409 saldo_proyectado_negativo` con las cifras de `antes` y `despues`. Por
+  ejemplo, una transferencia por el mismo dinero que ya se declaró reembolsado en
+  Mercado Pago. No bloquea: se corrige la declaración o se repite con `confirmar: true`.
+  Como lo exige el servidor, no depende de que el panel lo muestre. Un movimiento que
+  acerca el saldo a cero no pide confirmación.
+- **La nota no lleva el número completo de una cuenta:** el de la transferencia o los
+  últimos 4 dígitos. Los movimientos son soporte contable y la supresión no los toca.
+- Otros `409`: `monto_supera_pago` (con `maximo`), `correccion_negativa` (con `neto`),
+  `correccion_invalida`, `sin_reembolso_abierto` (un intento fallido sin nada abierto) y
+  `pago_no_cobrado`.
 
 ### Lo que puede hacer el negocio
 
@@ -345,8 +374,9 @@ Mercado Pago permite reembolsar hasta 180 días después de aprobado el pago.
 - `GET /admin/orders/:id` trae `payments` (los pagos, con su reembolso derivado),
   `refundMovements` y `refundHistory`.
 - `GET /admin/orders?reembolso=abierto` (o `por_verificar`, `resuelto`,
-  `excedido`) lista los pedidos con un reembolso en esa situación, y cada fila trae
-  `refunds_pending` (abiertos, por verificar o excedidos).
+  `excedido`) lista los pedidos con un reembolso en esa situación, y
+  `reembolso=pendiente` reúne los que faltan por cerrar (abiertos, por verificar o
+  excedidos). Cada fila trae `refunds_pending`, que cuenta esos mismos.
 
 ### Otros casos
 
@@ -357,6 +387,76 @@ Mercado Pago permite reembolsar hasta 180 días después de aprobado el pago.
   navegador y una persona lo revisa; con Mercado Pago se responde
   `503 catalogo_no_disponible`, porque un cobro automático no puede usar un precio
   que nadie verificó.
+
+## Alertas
+
+Lo que no se arregla solo queda en la tabla `alerts`, para el panel
+(`src/services/paymentAlerts.ts`; las reglas, en `src/utils/constants/alerts.ts`).
+Las **críticas** salen además por correo al negocio, una vez por incidencia, y pasan
+primero en el outbox.
+
+| `kind`                     | Gravedad     | Clase     | Cuándo se abre                                                                                                                       | `ref`     |
+| -------------------------- | ------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------- |
+| `pago_sin_reflejar`        | Crítica      | Condición | Un pago aprobado lleva más de 30 min guardado sin pagar el pedido ni quedar por devolver                                             | Pago      |
+| `pago_sin_orden`           | Crítica      | Evento    | Llega un pago aprobado para un pedido que nunca mostró su enlace                                                                     | Pago      |
+| `cambio_en_pedido_cerrado` | Según cambio | Evento    | Aparece una incidencia (`mp_anomaly`) en un pedido pagado o cancelado. Es crítica si es `pago_aplicado_cambio` (posible contracargo) | Pedido    |
+| `incidencia_mp`            | Aviso        | Condición | Un pedido sin pagar tiene una incidencia: otro monto, centavos o respuestas que cambian                                              | Pedido    |
+| `pedido_sin_conciliar`     | Aviso        | Condición | Un pedido sin pagar lleva más de 8 h sin una consulta exitosa, o había perdido su próxima revisión                                   | Pedido    |
+| `reembolso_excedido`       | Aviso        | Condición | Se devolvió más de lo adeudado. También cuando se reembolsa en Mercado Pago sin haber registrado antes lo adeudado                   | Pago      |
+| `reembolso_sin_confirmar`  | Aviso        | Condición | Una declaración de hace más de 24 h sigue sin reflejarse en Mercado Pago                                                             | Pago      |
+| `cron_detenido`            | Crítica      | Condición | La última ejecución del cron de pagos tiene más de 45 min                                                                            | —         |
+| `cron_acumulacion`         | Aviso        | Condición | Más de 12 vencidos en dos ejecuciones seguidas                                                                                       | —         |
+| `cron_atraso_creciente`    | Aviso        | Condición | El más antiguo de una categoría lleva más de 1 h de atraso, y el atraso creció en 3 ejecuciones seguidas                             | Categoría |
+| `cron_errores_mp`          | Aviso        | Condición | Tres ejecuciones seguidas con errores de Mercado Pago, entre las que sí lo consultaron                                               | —         |
+| `cron_sobre_umbral`        | Aviso        | Condición | Una ejecución pasó de 40 consultas a D1 o de 40 peticiones externas                                                                  | —         |
+
+Los umbrales son un punto de partida, no límites de Mercado Pago: están como
+constantes al principio de `paymentAlerts.ts` y se ajustan con lo que muestre
+`cron_runs`.
+
+### Quién las cierra
+
+- **Condición:** el cron de pagos, tras **dos evaluaciones limpias seguidas**. A mano no
+  se puede (`409 alerta_de_condicion`): seguiría siendo cierta y se abriría otra vez.
+- **Evento:** solo una persona, con una nota. Algo ya pasó, y no hay una condición que
+  desaparezca. Mientras siga abierta, un `cambio_en_pedido_cerrado` mantiene el pedido
+  en consulta; al cerrarla deja de consultarse, aunque la incidencia siga igual.
+
+Cada evaluación da uno de tres resultados, y por eso «dos limpias» no es lo mismo que
+«dos ejecuciones»:
+
+| Resultado   | Qué pasa con una alerta abierta        | Ejemplo                                                                                                                |
+| ----------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Presente    | Se actualiza y la cuenta vuelve a cero | La condición sigue                                                                                                     |
+| Ausente     | Suma una evaluación limpia             | Se leyó y ya no está                                                                                                   |
+| Sin evaluar | Queda como estaba                      | Falló la lectura, no alcanzó el presupuesto, o no hubo consultas a Mercado Pago con qué saber si ya volvió a responder |
+
+Un error de Mercado Pago nunca da por superada una alerta de un pedido o de un pago:
+esas se leen de lo guardado, que solo cambia con una consulta que salió bien.
+
+**Si reaparece, es otra incidencia**, con su propia fila y su correo: la llave única
+(`kind` + `ref`) solo cubre las abiertas. Cada fila guarda `first_detected_at`,
+`last_detected_at`, `acknowledged_at` (el negocio la vio; no la cierra), `resolved_at`,
+`resolved_by` (`sistema` o `negocio`) y la nota.
+
+### El cron no puede avisar de que se detuvo
+
+De eso se encarga el cron de cada hora (`checkPaymentsCron`): si la última fila de
+`cron_runs` tiene más de 45 minutos, abre `cron_detenido` y envía el correo él mismo,
+porque quien vacía el outbox es justo el que no está corriendo. Cubre también al que
+arranca y muere antes de registrarse. Como el horario corre de 8 a. m. a 8 p. m., una
+caída de noche se avisa a las 8 de la mañana. En local el cron no corre solo, así que
+esta alerta aparece si se dispara el horario a mano.
+
+### Rutas
+
+- `GET /admin/alerts?estado=abiertas|cerradas|todas&limit=&offset=` → `{alertas, total,
+abiertas, sinVer}`. Por defecto, las abiertas, con las críticas primero. `abiertas` y
+  `sinVer` no dependen del filtro.
+- `PATCH /admin/alerts/:id/acknowledge` la marca como vista.
+- `PATCH /admin/alerts/:id/resolve` con `{nota}` cierra una de evento.
+- `GET /admin/orders?alertas=1` lista los pedidos con alguna abierta; cada fila trae
+  `alerts_open`, y el detalle del pedido, `alerts`.
 
 ## Configuración
 
@@ -397,11 +497,11 @@ de gastar** (`src/services/cronBudget.ts`):
 
 - **Umbral preventivo de 40**, en D1 y en peticiones externas. El margen hasta 50
   absorbe una estimación que se quede corta; pasar de 40 queda en el registro
-  como `cron_pagos_sobre_umbral` y en la parte 2 abre una alerta.
+  como `cron_pagos_sobre_umbral` y abre una alerta en la ejecución siguiente.
 - **Admisión.** Cada unidad de trabajo (conciliar un pedido, y cancelarlo si toca)
   arranca solo si cabe entera bajo 40: lo consumido, más su costo estimado, más
-  las reservas de lo que falta (recordatorios, el outbox con 3 correos como
-  mínimo y el cierre, que incluye el correo de una alerta crítica).
+  las reservas de lo que falta (recordatorios, alertas, el outbox con 3 correos como
+  mínimo y el cierre). El correo de una alerta crítica usa uno de esos tres, el primero.
 - **Costo estimado** de cada tipo de operación: el mayor entre un valor
   conservador y el máximo observado en los últimos 7 días (`cron_runs.costs`), y
   sube en la misma ejecución si una unidad costó más.
@@ -424,8 +524,7 @@ sentencias, peticiones a Mercado Pago y a Resend), los errores, el costo máximo
 por operación, el consumo por paso, y por categoría lo vencido, lo procesado y lo
 postergado con su razón (`presupuesto_d1`, `presupuesto_http`, `tope_registros`,
 `tope_mp`). Al terminar guarda también cuántos quedaron vencidos por categoría y
-el atraso del más antiguo: con eso la parte 2 alerta si algo se acumula. Se
-guardan 30 días.
+el atraso del más antiguo: de ahí salen las alertas del cron. Se guardan 30 días.
 
 ```bash
 npx wrangler d1 execute flormorado-orders --local --command "SELECT started_at, d1_queries, mp_requests, resend_requests, items, backlog FROM cron_runs ORDER BY id DESC LIMIT 5"
@@ -507,6 +606,14 @@ Se hacen cuando esté el frontend (Tanda B), antes de mezclar. Las hace Iván.
       devolver y la orden se cierra. No sale aviso, porque lo canceló el negocio.
 - [ ] **Bancolombia y PSE**, un pedido nuevo para cada uno, de lunes a viernes entre 7:00
       y 18:00 y con URLs de regreso (ver la lista siguiente).
+- [ ] **Registrar cada movimiento de reembolso desde el panel:** adeudado, declarado,
+      devuelto fuera, condonado, intento fallido y una corrección.
+- [ ] **La advertencia de doble conteo.** Declarar un reembolso y, sin que Mercado Pago lo
+      confirme, registrar la misma cifra como devuelta por fuera.
+- [ ] **Alertas en el panel.** Verlas, marcar una como vista y cerrar una de evento con su
+      nota. `FM-20261221-003` ya sirve: devolvió $25.000 sin nada adeudado, así que la
+      siguiente ejecución del cron abre `reembolso_excedido`; al registrar esos $25.000
+      como adeudados se cierra sola en dos ejecuciones.
 
 ## Pendiente de confirmar en el sandbox
 
@@ -645,7 +752,7 @@ Después:
       $25.000, no la suma de las dos lecturas. El pedido siguió en `pago_confirmado`.
 - [ ] **Contracargos y reclamos.** Qué estado toma el pago y la orden ante un
       contracargo o un reclamo, y si llega un aviso del webhook. Hoy aparece
-      como `pago_aplicado_cambio`.
+      como `pago_aplicado_cambio`, con una alerta crítica.
 - [ ] **Avisos de pagos.** Que Mercado Pago mande el tópico `payment` para un pago de
       Checkout Pro con Orders, llegue o no a la orden, y que su firma valide.
 - [x] **Qué fecha se mueve** (2026-12-21). El `last_updated_date` de la orden no cambia

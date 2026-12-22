@@ -37,7 +37,8 @@ El negocio cobra de tres formas: **contraentrega**, **llave BRE-B** y, desde `FM
 - **Cobrar con Mercado Pago** (`FMC-0049`, Checkout Pro vía Orders API): abre una sola orden de pago por pedido, confirma el pago por el webhook, el regreso del comprador o el cron, cancela a las 26 horas el pedido que nunca se pagó sin tocar uno con un PSE en curso, y lleva el rastro de los reembolsos, que se hacen a mano en Mercado Pago, como movimientos que no se editan. El cron de pagos revisa solo lo que le toca, con un calendario por pedido y un presupuesto que no pasa de los límites del plan gratuito. Los correos que dependen del pago salen por un outbox con reintentos. Detalle en [`docs/mercadoPago.md`](docs/mercadoPago.md).
 - **Notificar** al cliente por correo y al negocio con un resumen cada hora, de 8am a 8pm.
 - **Recibir mensajes de contacto** del formulario de la página de contacto, guardarlos y reenviarlos al correo del negocio, con el correo del cliente como `reply-to`.
-- **Exponer el panel de control** (`/admin/*`): pedidos, clientes y mensajes de contacto en JSON, protegidos por clave, para que el frontend los muestre en tablas.
+- **Avisar de lo que no se arregla solo** (`FMC-0049`): un pago aprobado que no llegó a su pedido, un cambio en un pedido ya pagado, un reembolso que no cuadra o un cron de pagos detenido abren una alerta en el panel, y las críticas salen además por correo.
+- **Exponer el panel de control** (`/admin/*`): pedidos, clientes, alertas y mensajes de contacto en JSON, protegidos por clave, para que el frontend los muestre en tablas.
 
 ---
 
@@ -92,7 +93,7 @@ src/
 ├── middleware/        → adminAuth (clave del panel) y rateLimit (límite por IP)
 ├── routes/            → health, orders, contact, account, admin*, webhooks
 ├── schemas/           → validación Zod del pedido, el contacto, el catálogo y el panel
-├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile, mercadoPago (API de Orders), mpOrders (pagos de pedidos), mpRefunds (reembolsos), mpSchedule (calendario de conciliación), paymentsCron y cronBudget (cron de pagos y su presupuesto), outbox y paymentEmails (correos con reintento)
+├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile, mercadoPago (API de Orders), mpOrders (pagos de pedidos), mpRefunds y refundMovements (reembolsos y sus movimientos), paymentAlerts (alertas de pagos), mpSchedule (calendario de conciliación), paymentsCron y cronBudget (cron de pagos y su presupuesto), outbox y paymentEmails (correos con reintento)
 ├── templates/         → correo al cliente, aviso de contacto, resumen y avisos al negocio
 ├── types/             → bindings del Worker
 └── utils/constants/   → ciudades, estados, reglas de precio
@@ -236,9 +237,13 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `GET`  | `/orders/:id/pago?llave=<idempotencyKey>` | Estado del pago de un pedido de Mercado Pago, para la página a la que vuelve el comprador: `{pedido, estado, estadoPago, total, pagoUrl, pagoVence}`. `estadoPago` es `aprobado`, `pendiente`, `rechazado` o `sin_pago`; `pagoUrl` trae el enlace de la misma orden para reintentar cuando aplica (`null` si Mercado Pago no respondió completo, porque el pedido podría estar pagado), y `pagoVence` hasta cuándo se puede empezar a pagar. Consulta a Mercado Pago mientras el pedido siga sin pagar. Con otra llave o un pedido de otro método responde `404` |
 | `POST` | `/webhooks/mercadopago` | Avisos de Mercado Pago sobre órdenes (tópico `order`) y pagos (tópico `payment`). Verifica la firma y responde siempre `200`; lo demás se consulta en segundo plano. Sin CORS: llama el servidor de Mercado Pago |
 | `POST` | `/contact` | Guarda y reenvía un mensaje del formulario de contacto al correo del negocio. Devuelve `radicado` y `fecha`, que la Ley 1480 exige entregarle al cliente por cada PQR. Solo acepta llamadas desde los orígenes autorizados |
-| `GET`  | `/admin/orders` | Lista pedidos (`limit`, `offset`, `status`, `reembolso` y `q`, que busca por número de pedido, documento, celular, correo o nombre completo). `reembolso` es la situación del reembolso de algún pago: `abierto`, `por_verificar`, `resuelto` o `excedido`. Cada fila trae `refunds_pending`. Requiere `Authorization: Bearer <ADMIN_PASSWORD>` |
-| `GET`  | `/admin/orders/:id` | Detalle de un pedido: productos, historial de estado y notificaciones; en Mercado Pago, además, `payments` (con su reembolso derivado), `refundMovements` y `refundHistory` |
+| `GET`  | `/admin/orders` | Lista pedidos (`limit`, `offset`, `status`, `reembolso` y `q`, que busca por número de pedido, documento, celular, correo o nombre completo). `reembolso` es la situación del reembolso de algún pago: `abierto`, `por_verificar`, `resuelto` o `excedido`, o `pendiente` para todos los que faltan por cerrar. `alertas=1` deja solo los que tienen alguna alerta abierta. Cada fila trae `refunds_pending` y `alerts_open`. Requiere `Authorization: Bearer <ADMIN_PASSWORD>` |
+| `GET`  | `/admin/orders/:id` | Detalle de un pedido: productos, historial de estado y notificaciones; en Mercado Pago, además, `payments` (con su reembolso derivado), `refundMovements`, `refundHistory` y `alerts` (las abiertas) |
 | `PATCH` | `/admin/orders/:id/status` | Cambia el estado del pedido, validando la transición según el método de pago |
+| `POST` | `/admin/orders/:id/payments/:paymentId/movements` | Registra un movimiento de reembolso (`tipo`: `adeudado`, `declarado_mp`, `devuelto_fuera`, `condonado` o `intento_fallido`) o corrige uno (`corrige`). Lleva `version`, el `mp_state_stamp` del pedido. Devuelve `movimiento`, `situacion` y `saldo` |
+| `GET`  | `/admin/alerts` | Lista las alertas de pagos (`estado`: `abiertas`, `cerradas` o `todas`; `limit`, `offset`). Devuelve `alertas`, `total`, `abiertas` y `sinVer` |
+| `PATCH` | `/admin/alerts/:id/acknowledge` | Marca una alerta como vista, sin cerrarla |
+| `PATCH` | `/admin/alerts/:id/resolve` | Cierra una alerta de evento con una `nota`. Las de condición las cierra el cron |
 | `GET`  | `/admin/customers` | Lista fichas con pedidos y total comprado calculados desde `orders` (`limit`, `offset`, `marketing` = `1` autorizadas o `0` de baja, y `q`, que busca por nombre completo, documento, y cualquier celular o correo usado en sus pedidos o en sus cuentas) |
 | `GET`  | `/admin/customers/:id` | Detalle de una ficha: sus datos, su historial de pedidos con lo que respondió en la casilla de novedades (prueba del consentimiento), los `celulares` y `correos` que ha usado y las `cuentas` que hicieron sus pedidos, con sus correos anteriores |
 | `PATCH` | `/admin/customers/:id/opt-out` | Da de baja las novedades de un cliente (Ley 1581) |
@@ -286,8 +291,11 @@ Respuestas de `/admin/*`:
 | ------ | ------ |
 | `401`  | Falta el header `Authorization: Bearer <clave>` o la clave no coincide con `ADMIN_PASSWORD` |
 | `429`  | Más de 30 peticiones por minuto desde la misma IP, antes de verificar la clave |
-| `404`  | El pedido, cliente o mensaje no existe |
+| `400`  | Datos inválidos |
+| `404`  | El pedido, pago, movimiento, cliente, alerta o mensaje no existe |
 | `409`  | `PATCH .../orders/:id/status` con una transición que no aplica al estado o método de pago actuales; la respuesta incluye `permitidos` con los estados válidos. Si otro cambio de estado llegó en medio, `permitidos` viene vacío y hay que recargar el pedido (`FMC-0055`) |
+| `409`  | `POST .../movements`: el pedido cambió desde que se cargó (`pedido_cambio`), el movimiento devolvería de más (`saldo_proyectado_negativo`, con las cifras; se acepta con `confirmar: true`), o no aplica (`monto_supera_pago`, `correccion_negativa`, `correccion_invalida`, `sin_reembolso_abierto`, `pago_no_cobrado`) |
+| `409`  | `PATCH .../alerts/:id/resolve` con una alerta que cierra el cron (`alerta_de_condicion`) o que ya estaba cerrada (`alerta_cerrada`) |
 
 Respuestas de `/account/*`:
 
