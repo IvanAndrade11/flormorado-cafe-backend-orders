@@ -258,6 +258,7 @@ un cambio que no ocurrió.
 | Tipo                     | A quién | Cuándo                                                                      |
 | ------------------------ | ------- | --------------------------------------------------------------------------- |
 | `confirmacion_pago`      | Cliente | Al confirmarse el pago                                                      |
+| `recordatorio_pago`      | Cliente | Una hora después del pedido, si sigue sin pagar (una vez por pedido)        |
 | `reembolso_pendiente`    | Negocio | Cobro doble, o pago aprobado en un pedido cancelado                         |
 | `recordatorio_reembolso` | Negocio | Un reembolso lleva más de 3 días abierto (una vez por cada vez que se abre) |
 | `pago_atascado`          | Negocio | Un pago lleva más de 48 horas en curso (una vez por pedido)                 |
@@ -265,6 +266,34 @@ un cambio que no ocurrió.
 
 Los avisos de reembolso se arman al enviarse: el recordatorio dice lo que **falta**
 por devolver, no lo que se debía al principio.
+
+### Volver al pago
+
+El comprador que cerró la página del pago puede retomarlo por dos caminos, y los dos
+llevan a `/checkout/pago` con la `llave` del pedido. Nunca a Mercado Pago directamente:
+esa página consulta antes de ofrecer pagar, así que no invita a pagar dos veces.
+
+- **Desde su cuenta.** `GET /account/orders` trae `payment_state` (`sin_pago`,
+  `rechazado` o `pendiente`; `null` si no es de Mercado Pago o ya no está en `nuevo`), y
+  el detalle suma `payment_expires_at` y `payment_key`. La llave viene solo si hay algo
+  que hacer con ella: pagar, o ver cómo va un pago en curso. Es el estado guardado, sin
+  consultar a Mercado Pago. Quien compró como invitado también puede: al entrar con ese
+  correo, la cuenta reclama el pedido. Ya pagado, trae `paid_method_type` y
+  `paid_method_id`, los del pago aplicado, para que la cuenta diga con qué se pagó.
+- **Desde el recordatorio** (`src/services/paymentReminders.ts`), que encola el cron de
+  pagos con estas reglas:
+  - Sale **una vez por pedido**, cuando cumple una hora y le quedan al menos dos para
+    pagar, y solo de **8 a. m. a 7 p. m.** de Colombia. Uno de la noche sale en la
+    mañana, y uno que falló al enviarse no se reintenta fuera de ese horario.
+  - **Solo si Mercado Pago acaba de confirmar que no hay un pago.** El cron adelanta la
+    revisión de esos pedidos (`advanceReminderChecks`) y los encola después de
+    conciliarlos, con una consulta de menos de 30 minutos. Con Mercado Pago caído, espera.
+  - No sale si hay un pago en curso o una incidencia, si la persona (el mismo documento)
+    hizo después otro pedido que no se canceló, o si su ficha está suprimida. Se
+    comprueba otra vez al enviarlo: si dejó de hacer falta, la fila queda `fallido` con
+    «ya no hacía falta», y eso no alerta al negocio.
+  - Hasta **20 al día**, porque comparten los 100 correos de Resend con las
+    confirmaciones, y de último en la fila de correos.
 
 ## Reembolsos
 
@@ -464,7 +493,7 @@ abiertas, sinVer}`. Por defecto, las abiertas, con las críticas primero. `abier
 | ------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `MP_ACCESS_TOKEN`   | Secreto (`npx wrangler secret put MP_ACCESS_TOKEN`) | Access token de **producción** de la aplicación. Sin él, `mercado_pago` responde `503 pasarela_no_disponible` y nada más cambia |
 | `MP_WEBHOOK_SECRET` | Secreto                                             | «Tus integraciones» → tu aplicación → Webhooks → clave secreta. Sin él, los avisos se ignoran y confirman el regreso y el cron  |
-| `STORE_BASE_URL`    | Variable en `wrangler.toml`                         | Origen de la tienda, para las URLs de regreso                                                                                   |
+| `STORE_BASE_URL`    | Variable en `wrangler.toml`                         | Origen de la tienda, para las URLs de regreso y el enlace del recordatorio                                                      |
 | Cron de pagos       | `crons` en `wrangler.toml`                          | `*/15 * * * *`. `src/index.ts` lo distingue del resumen por ese texto: si se cambia en uno, se cambia en el otro                |
 
 **Webhook.** En «Tus integraciones» → Webhooks → modo productivo:
@@ -551,7 +580,10 @@ dinero falso.
    titular** de la tarjeta de prueba decide el resultado: `APRO` aprueba y
    `OTHE` lo rechaza. `CONT` lo deja pendiente, en revisión. Con la sesión de la
    vendedora la página deja agregar la tarjeta, pero el botón «Pagar» no se habilita
-   y no dice por qué: sería pagarse a sí misma.
+   y no dice por qué: sería pagarse a sí misma. Con otra sesión abierta puede salir
+   «Una de las partes con la que intentas hacer el pago es de prueba». Todas las
+   ventanas de incógnito comparten la sesión: ciérralas todas y entra solo con la
+   compradora.
 4. **Volver a la tienda.** En local la orden no lleva URLs de regreso (Mercado Pago
    no acepta las que no son https), así que abre tú
    `http://localhost:4321/checkout/pago` en la misma pestaña, y la página consulta
@@ -584,6 +616,13 @@ en Mercado Pago), adelanta su vigilancia:
 npx wrangler d1 execute flormorado-orders --local --command "UPDATE orders SET mp_audit_next_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 'FM-…'"
 ```
 
+Para probar el recordatorio de pago sin esperar una hora, corre la fecha del pedido y
+dispara el cron de pagos, entre 8 a. m. y 7 p. m.:
+
+```bash
+npx wrangler d1 execute flormorado-orders --local --command "UPDATE orders SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-65 minutes') WHERE id = 'FM-…'"
+```
+
 Para ver los correos pendientes:
 
 ```bash
@@ -592,12 +631,46 @@ npx wrangler d1 execute flormorado-orders --local --command "SELECT kind, ref, s
 
 ## Pruebas funcionales pendientes
 
-Se hacen cuando esté el frontend (Tanda B), antes de mezclar. Las hace Iván.
+Se hacen con el frontend de la Tanda B, antes de mezclar. Las hace Iván. Para ver la
+opción en local hay que crear el flag `mercadoPagoEnabled` en ConfigCat y encenderlo
+solo en el ambiente de desarrollo.
 
-- [ ] **Contraentrega y BRE-B siguen igual.** Un pedido de cada uno desde la tienda,
+- [x] **Contraentrega y BRE-B siguen igual.** Un pedido de cada uno desde la tienda,
       con su correo y en el resumen. Es la más importante: la `0014` reconstruye
       `orders`, y desde que se aplicó en local (2026-12-18) solo se han creado pedidos de
-      Mercado Pago.
+      Mercado Pago. El 2026-12-22, `FM-20261222-003` (contraentrega) y `-004` (BRE-B)
+      quedaron guardados con sus líneas, su total y su correo enviado, y salieron en el
+      resumen.
+- [ ] **El flag.** Apagado, el checkout solo ofrece contraentrega y BRE-B. Apagarlo con
+      «Mercado Pago» ya elegido obliga a elegir otra opción.
+- [x] **Pago aprobado desde la tienda** (`APRO`). Al realizar el pedido, el carrito queda
+      vacío y se abre Mercado Pago. Después, `/checkout/pago` en la misma pestaña muestra
+      la confirmación completa. El backend confirmó `FM-20261222-005` con un solo correo.
+- [ ] **Pago rechazado, pendiente y abandonado** (`OTHE`, `CONT` y volver sin pagar).
+      `/checkout/pago` ofrece pagar en el primero y en el tercero, nunca en el segundo.
+      Con `OTHE`, `FM-20261222-006` salía «en proceso»; corregido el 2026-12-22 (ver
+      `waiting_retry` en la lista siguiente) y pagado después con `APRO` desde «Intentar
+      de nuevo», en la misma orden y con un solo correo. Con `CONT`, `-008` queda «en
+      proceso», sin enlace. Falta el abandonado.
+- [x] **Un rechazo con URLs de regreso**, como en producción (`OTHE`, ver «Probar con URLs
+      de regreso»). `FM-20261222-007` (2026-12-22) quedó igual que sin ellas, en
+      `waiting_retry`, y `/checkout/pago` dice «Tu pago no se aprobó». La orden nace con
+      `retries.allowed: false`, pero tras el rechazo pasa a `true`. Se pagó después
+      con `APRO` en la misma orden: `pago_confirmado`, con un solo correo.
+- [ ] **Volver al pago desde la cuenta.** Un pedido sin pagar dice «Falta el pago» en
+      «Mis pedidos», y su detalle tiene «Continuar con el pago». Uno en proceso (`-008`)
+      dice «Pago en proceso» y su botón solo deja ver cómo va. Al pagarlo, el botón
+      desaparece.
+- [ ] **El medio usado, en la cuenta.** Un pedido pagado (`-006`) dice «Tarjeta de
+      crédito» en vez de «Tarjeta, PSE o Bancolombia», en la lista y en el detalle; uno
+      sin pagar sigue con el texto general. Falta verlo con un PSE y un Bancolombia
+      aprobados.
+- [ ] **El recordatorio por correo.** Un pedido con un número de documento que no tenga
+      otro más nuevo, sin pagar. Para no esperar la hora, córrele la fecha y dispara el
+      cron de pagos (ver «Para probar el recordatorio»). Llega un correo, su botón abre
+      `/checkout/pago`, y una segunda ejecución del cron no manda otro.
+- [ ] **Mercado Pago apagado en el backend.** Sin `MP_ACCESS_TOKEN`, la tienda pide elegir
+      otro método, conserva el carrito y no crea ningún pedido.
 - [ ] **Estados desde el panel.** Llevar esos dos pedidos hasta «Entregado» y revisar el
       historial.
 - [ ] **Cancelar desde el panel un pedido de Mercado Pago sin pagar.** Su `pagoUrl` debe
@@ -605,7 +678,8 @@ Se hacen cuando esté el frontend (Tanda B), antes de mezclar. Las hace Iván.
 - [ ] **Cancelar desde el panel uno ya pagado** (`FM-20261221-002`). Su total queda por
       devolver y la orden se cierra. No sale aviso, porque lo canceló el negocio.
 - [ ] **Bancolombia y PSE**, un pedido nuevo para cada uno, de lunes a viernes entre 7:00
-      y 18:00 y con URLs de regreso (ver la lista siguiente).
+      y 18:00. Hasta el 2026-12-22 ninguno se ha podido completar en el sandbox (ver la
+      lista siguiente).
 - [ ] **Registrar cada movimiento de reembolso desde el panel:** adeudado, declarado,
       devuelto fuera, condonado, intento fallido y una corrección.
 - [ ] **La advertencia de doble conteo.** Declarar un reembolso y, sin que Mercado Pago lo
@@ -631,17 +705,25 @@ Lo primero, antes que todo lo demás:
 - [x] **«Transferencia con Bancolombia» se deja** (decisión del negocio,
       2026-12-18): como PSE, el cliente la autoriza en su banco, y no es el caso
       de Efecty, que puede tardar días.
-- [ ] **«Transferencia con Bancolombia» no se ha podido probar.** En
-      `FM-20261221-005` dio el mismo error que PSE y no registró ningún pago
-      (2026-12-21, pasadas las 9 p. m.). Según la
-      [documentación del Botón Bancolombia](https://www.mercadopago.com.co/developers/es/docs/checkout-api-payments/integration-configuration/bancolombia-button),
-      su sandbox solo atiende de lunes a viernes, de 7:00 a 18:00, y exige una URL de
-      regreso, que en local no va. Repetir en ese horario y con URLs de regreso (ver
-      «Probar con URLs de regreso»).
-- [ ] **El `id`, el tipo y la duración de esa transferencia.** La misma página la
-      nombra `boton_bancolombia`, de tipo `bank_transfer`, y dice que un pago sin
-      autorizar vence a los 12 minutos. Falta verlo en Checkout Pro. Con ese tipo,
-      los avisos la nombran «transferencia bancaria (<id>)».
+- [ ] **«Transferencia con Bancolombia» no se ha podido completar: falla la página de su
+      sandbox.** El 2026-12-22 (martes, dentro de su horario: lunes a viernes, de 7:00 a
+      18:00, según la
+      [documentación del Botón Bancolombia](https://www.mercadopago.com.co/developers/es/docs/checkout-api-payments/integration-configuration/bancolombia-button))
+      se intentó con `FM-20261222-001`, sin URLs de regreso, y con `FM-20261222-002`, con
+      ellas. Las dos veces Mercado Pago creó el pago y abrió la página de Bancolombia, que
+      mostró «¡Discúlpanos, ocurrió un error!». **No es por la URL de regreso:** en los dos
+      pagos Mercado Pago le pasó a Bancolombia una suya (`callback_url`). Volver a
+      intentarlo otro día, o con una compra real pequeña en producción antes de ofrecerlo.
+- [x] **El `id` y el tipo de esa transferencia, y cómo se reporta en curso**
+      (2026-12-22): `boton_bancolombia`, de tipo `bank_transfer`, en
+      `pending`/`pending_waiting_transfer`, y la orden pasa a `action_required`. El
+      backend lo da por `pendiente` y no entrega el enlace, aunque la página del banco
+      haya fallado. Con ese tipo, los avisos la nombran «transferencia bancaria (<id>)».
+- [ ] **Cuándo vence esa transferencia sin autorizar.** La misma página dice que a los 12
+      minutos queda rechazada, pero la de `FM-20261222-001` seguía pendiente a los 76 y no
+      trae `date_of_expiration`. Importa porque, mientras siga pendiente,
+      `/checkout/pago` no deja intentar de nuevo y el cron no cancela el pedido: solo
+      avisa al negocio a las 48 horas.
 
 Después:
 
@@ -667,6 +749,13 @@ Después:
       quedaron en `pago_confirmado`, con un correo cada uno, aunque su orden sigue en
       `created`. Falta saber la causa y ver si en producción también pasa
       (`pago_mp_fuera_de_la_orden`).
+- [x] **Tras un rechazo que sí llega a la orden, queda en `action_required` con el detalle
+      `waiting_retry`** (2026-12-22, `FM-20261222-006`), no en `failed`, y con
+      `retries: { allowed: true, max_attempts: 20 }`. La documentación lo llama «reintento
+      automático», pero solo en Checkout API y sin decir quién reintenta; en los cinco
+      minutos siguientes no apareció otro pago. El backend lo trata como rechazado. Ese día
+      los pagos con tarjeta y con Bancolombia sí llegaron a su orden, a diferencia del
+      anterior.
 - [x] **`capture_mode` no es la causa** (2026-12-21). Hasta ese día se mandaba
       `automatic`; la referencia de Mercado Pago dice que en Checkout Pro siempre es
       `automatic_async`. `FM-20261221-003` se pagó con el valor nuevo y, cinco

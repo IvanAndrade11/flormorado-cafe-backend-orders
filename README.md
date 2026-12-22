@@ -34,7 +34,7 @@ El negocio cobra de tres formas: **contraentrega**, **llave BRE-B** y, desde `FM
 - **Registrar al cliente** en una ficha por su documento, con su consentimiento vigente para recibir novedades.
 - **Ligar el pedido a la cuenta del cliente**, si la tiene: una cuenta es un correo verificado con un código, sin contraseña.
 - **Indicar cómo pagar** por BRE-B: la llave y el titular de la empresa van en la respuesta y en el correo.
-- **Cobrar con Mercado Pago** (`FMC-0049`, Checkout Pro vía Orders API): abre una sola orden de pago por pedido, confirma el pago por el webhook, el regreso del comprador o el cron, cancela a las 26 horas el pedido que nunca se pagó sin tocar uno con un PSE en curso, y lleva el rastro de los reembolsos, que se hacen a mano en Mercado Pago, como movimientos que no se editan. El cron de pagos revisa solo lo que le toca, con un calendario por pedido y un presupuesto que no pasa de los límites del plan gratuito. Los correos que dependen del pago salen por un outbox con reintentos. Detalle en [`docs/mercadoPago.md`](docs/mercadoPago.md).
+- **Cobrar con Mercado Pago** (`FMC-0049`, Checkout Pro vía Orders API): abre una sola orden de pago por pedido, confirma el pago por el webhook, el regreso del comprador o el cron, cancela a las 26 horas el pedido que nunca se pagó sin tocar uno con un PSE en curso, y lleva el rastro de los reembolsos, que se hacen a mano en Mercado Pago, como movimientos que no se editan. El cron de pagos revisa solo lo que le toca, con un calendario por pedido y un presupuesto que no pasa de los límites del plan gratuito. Los correos que dependen del pago salen por un outbox con reintentos, y el comprador que dejó su pedido sin pagar recibe un recordatorio con el enlace para volver a su pago. Detalle en [`docs/mercadoPago.md`](docs/mercadoPago.md).
 - **Notificar** al cliente por correo y al negocio con un resumen cada hora, de 8am a 8pm.
 - **Recibir mensajes de contacto** del formulario de la página de contacto, guardarlos y reenviarlos al correo del negocio, con el correo del cliente como `reply-to`.
 - **Avisar de lo que no se arregla solo** (`FMC-0049`): un pago aprobado que no llegó a su pedido, un cambio en un pedido ya pagado, un reembolso que no cuadra o un cron de pagos detenido abren una alerta en el panel, y las críticas salen además por correo.
@@ -93,7 +93,7 @@ src/
 ├── middleware/        → adminAuth (clave del panel) y rateLimit (límite por IP)
 ├── routes/            → health, orders, contact, account, admin*, webhooks
 ├── schemas/           → validación Zod del pedido, el contacto, el catálogo y el panel
-├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile, mercadoPago (API de Orders), mpOrders (pagos de pedidos), mpRefunds y refundMovements (reembolsos y sus movimientos), paymentAlerts (alertas de pagos), mpSchedule (calendario de conciliación), paymentsCron y cronBudget (cron de pagos y su presupuesto), outbox y paymentEmails (correos con reintento)
+├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile, mercadoPago (API de Orders), mpOrders (pagos de pedidos), mpRefunds y refundMovements (reembolsos y sus movimientos), paymentAlerts (alertas de pagos), mpSchedule (calendario de conciliación), paymentsCron y cronBudget (cron de pagos y su presupuesto), outbox y paymentEmails (correos con reintento), paymentReminders (recordatorio al comprador)
 ├── templates/         → correo al cliente, aviso de contacto, resumen y avisos al negocio
 ├── types/             → bindings del Worker
 └── utils/constants/   → ciudades, estados, reglas de precio
@@ -202,7 +202,7 @@ Los **secretos** viven en el almacén de Cloudflare y se cargan con `npx wrangle
 | `CUSTOMER_SESSION_SECRET`  | Secreto  | Firma el token de sesión de cuentas de cliente (`FMC-0048`). No cambia en `FMC-0053`: las sesiones abiertas siguen sirviendo |
 | `MP_ACCESS_TOKEN`          | Secreto  | Access token de Mercado Pago (`FMC-0049`). Opcional: sin él, pagar con Mercado Pago responde `503` y nada más cambia |
 | `MP_WEBHOOK_SECRET`        | Secreto  | Clave secreta de los webhooks de Mercado Pago. Opcional: sin ella se ignoran los avisos y confirman el regreso del comprador y el cron |
-| `STORE_BASE_URL`           | Variable | Origen de la tienda, a donde vuelve el comprador desde Mercado Pago. En local, `http://localhost:4321` en `.dev.vars` |
+| `STORE_BASE_URL`           | Variable | Origen de la tienda, a donde vuelve el comprador desde Mercado Pago o desde el recordatorio de pago. En local, `http://localhost:4321` en `.dev.vars` |
 | `ORDER_IP_LIMITER`, `ORDER_EMAIL_LIMITER`, `CONTACT_IP_LIMITER`, `ADMIN_IP_LIMITER`, `ACCOUNT_IP_LIMITER`, `ACCOUNT_EMAIL_LIMITER` | Binding | Limitadores de tasa de `wrangler.toml` (`[[ratelimits]]`) — fase 8 y `FMC-0048` |
 
 ---
@@ -255,8 +255,8 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `POST` | `/account/register` | Alias de `/account/login`, para la tienda anterior a `FMC-0053`; el `phone` que manda se ignora |
 | `POST` | `/account/verify` | Verifica el código, crea la cuenta si no existía, reclama los pedidos de invitado de ese correo y devuelve el token de sesión (`Bearer`, 14 días) |
 | `GET`  | `/account/me` | Correo de la cuenta y, para precargar el checkout, nombre, apellido, celular y ciudad de su último pedido. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
-| `GET`  | `/account/orders` | Historial de pedidos de la cuenta. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
-| `GET`  | `/account/orders/:id` | Detalle de un pedido de la cuenta: productos, desglose del total y dirección de entrega. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `GET`  | `/account/orders` | Historial de pedidos de la cuenta, con cómo va el pago de los de Mercado Pago sin pagar (`payment_state`) y el medio con que se pagaron los demás (`paid_method_type`, `paid_method_id`). Con `limit` (hasta 50) y `offset` va por partes; sin `limit` van todos. `total` trae cuántos son. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `GET`  | `/account/orders/:id` | Detalle de un pedido de la cuenta: productos, desglose del total y dirección de entrega, y con qué llave y hasta cuándo se puede retomar su pago (`payment_key`, `payment_expires_at`). Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 | `POST` | `/account/email` | Pide el cambio de correo: manda un código al correo nuevo. Requiere `Authorization: Bearer <token>` |
 | `POST` | `/account/email/verify` | Verifica el código del cambio, cambia el correo, cierra las demás sesiones, avisa al correo anterior y devuelve `{token, correo}`. Requiere `Authorization: Bearer <token>` |
 
