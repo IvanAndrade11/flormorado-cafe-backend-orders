@@ -1,11 +1,22 @@
 import type { Catalog } from "@/schemas/catalog";
 import type { OrderRequest } from "@/schemas/order";
+import {
+  getOrderPayments,
+  loadMoneyState,
+  planRefunds,
+  refundStatements,
+} from "@/services/mpRefunds";
+import { closingTime, nextAudit } from "@/services/mpSchedule";
 import type { Env } from "@/types/env";
 import {
+  CANCELLED,
   computeTotals,
+  EMAIL_AWAITING_PAYMENT,
+  isPaidMpPayment,
   nextStatuses,
   parseCopPrice,
-  PAYMENT_METHODS,
+  type OrderActor,
+  type PaymentMethod,
   type PricedLine,
   type Totals,
 } from "@/utils/constants";
@@ -144,6 +155,7 @@ export const persistOrder = async (env: Env, args: PersistArgs) => {
   const { orderId, request, priced, pricesVerified, accountId, now } = args;
   const { contact, delivery, payment } = request;
   const timestamp = now.toISOString();
+  const isMercadoPago = payment.method === "mercado_pago";
 
   // La ficha es del documento (FMC-0053) y sus datos los define el último
   // pedido, consentimiento incluido: sin la casilla marcada, deja de recibir
@@ -197,12 +209,13 @@ export const persistOrder = async (env: Env, args: PersistArgs) => {
        document_type, document_number, payment_method,
        subtotal, shipping, total, prices_verified,
        customer_id, account_id,
-       marketing_consent_version, privacy_policy_version, terms_version
+       marketing_consent_version, privacy_policy_version, terms_version,
+       email_status, mp_next_check_at, mp_check_kind
      ) VALUES (
        ?1,?2,'nuevo',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
        (SELECT id FROM customers WHERE document_type = ?13 AND document_number = ?14),
        COALESCE(?20, (SELECT id FROM accounts WHERE email = lower(?6))),
-       ?21, ?22, ?23
+       ?21, ?22, ?23, ?24, ?25, ?26
      )`,
   ).bind(
     orderId,
@@ -228,6 +241,13 @@ export const persistOrder = async (env: Env, args: PersistArgs) => {
     contact.marketingConsentVersion ?? null,
     contact.privacyPolicyVersion ?? null,
     contact.termsVersion ?? null,
+    // Con Mercado Pago la confirmación sale al aprobarse el pago, no ahora.
+    isMercadoPago ? EMAIL_AWAITING_PAYMENT : "pendiente",
+    // Un pedido de Mercado Pago nace con su cierre programado: si nunca se
+    // abre la orden (Mercado Pago no respondió), nadie pudo pagarlo y el cron
+    // lo cancela a las 26 horas. Al abrirse la orden pasa a revisión de rutina.
+    isMercadoPago ? new Date(closingTime(timestamp)).toISOString() : null,
+    isMercadoPago ? "cierre" : null,
   );
 
   const insertItems = priced.lines.map((line) =>
@@ -282,6 +302,9 @@ export interface OrderListItem {
   status: string;
   // Para que el panel marque en la lista los pedidos cuya notificación falló.
   email_status: string;
+  // Pagos de Mercado Pago con un reembolso sin cerrar (abierto, por verificar
+  // o excedido), para marcarlos en la lista.
+  refunds_pending: number;
 }
 
 export interface ListOrdersArgs {
@@ -289,6 +312,9 @@ export interface ListOrdersArgs {
   offset: number;
   q?: string;
   status?: string;
+  // `abierto`, `por_verificar`, `resuelto` o `excedido`: pedidos con algún
+  // pago en esa situación de reembolso.
+  refund?: string;
 }
 
 // `q` busca por número de pedido y también por los datos con los que un cliente
@@ -299,7 +325,9 @@ const ORDER_FILTERS = `(?1 IS NULL
     OR phone LIKE ?1
     OR email LIKE ?1
     OR (customer_name || ' ' || customer_surname) LIKE ?1)
-  AND (?2 IS NULL OR status = ?2)`;
+  AND (?2 IS NULL OR status = ?2)
+  AND (?3 IS NULL OR EXISTS (
+    SELECT 1 FROM mp_payments p WHERE p.order_id = orders.id AND p.refund_case = ?3))`;
 
 /**
  * `q` y `status` viajan siempre como parámetros, presentes o no: es más
@@ -312,20 +340,24 @@ export const listOrders = async (
 ): Promise<{ orders: OrderListItem[]; total: number }> => {
   const q = args.q ? `%${args.q}%` : null;
   const status = args.status ?? null;
+  const refund = args.refund ?? null;
 
   const [rows, countRow] = await Promise.all([
     env.DB.prepare(
       `SELECT id, created_at, customer_name, customer_surname, city, total, payment_method, status,
-              email_status
+              email_status,
+              (SELECT COUNT(*) FROM mp_payments p
+                WHERE p.order_id = orders.id
+                  AND p.refund_case IN ('abierto', 'por_verificar', 'excedido')) AS refunds_pending
        FROM orders
        WHERE ${ORDER_FILTERS}
        ORDER BY created_at DESC, id DESC
-       LIMIT ?3 OFFSET ?4`,
+       LIMIT ?4 OFFSET ?5`,
     )
-      .bind(q, status, args.limit, args.offset)
+      .bind(q, status, refund, args.limit, args.offset)
       .all<OrderListItem>(),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM orders WHERE ${ORDER_FILTERS}`)
-      .bind(q, status)
+      .bind(q, status, refund)
       .first<{ n: number }>(),
   ]);
 
@@ -348,7 +380,6 @@ export interface OrderRow {
   document_type: string;
   document_number: string;
   payment_method: string;
-  bre_key: string | null;
   subtotal: number;
   shipping: number;
   total: number;
@@ -358,6 +389,25 @@ export interface OrderRow {
   marketing_consent_version: string | null;
   privacy_policy_version: string | null;
   terms_version: string | null;
+  // Mercado Pago (`migrations/0014`); vacíos en los demás métodos de pago.
+  mp_order_id: string | null;
+  mp_checkout_url: string | null;
+  mp_expires_at: string | null;
+  mp_status: string | null;
+  mp_status_detail: string | null;
+  paid_at: string | null;
+  // Conciliación (`FMC-0049`): cuándo respondió bien Mercado Pago por última
+  // vez, qué toca revisar y cuándo, y si hay algo que una persona tiene que
+  // mirar. `mp_state_stamp` y las huellas son internas y el panel no las usa.
+  mp_last_successful_check_at: string | null;
+  mp_failures: number;
+  mp_in_progress_since: string | null;
+  mp_anomaly: string | null;
+  mp_anomaly_at: string | null;
+  mp_next_check_at: string | null;
+  mp_check_kind: string | null;
+  mp_audit_next_at: string | null;
+  mp_audit_step: number;
 }
 
 export interface OrderItemRow {
@@ -378,6 +428,7 @@ export interface OrderStatusHistoryRow {
   from_status: string;
   to_status: string;
   changed_at: string;
+  actor: OrderActor;
 }
 
 export const getOrderDetail = async (env: Env, id: string) => {
@@ -387,7 +438,7 @@ export const getOrderDetail = async (env: Env, id: string) => {
 
   if (!order) return null;
 
-  const [items, history] = await Promise.all([
+  const [items, history, mercadoPago] = await Promise.all([
     env.DB.prepare("SELECT * FROM order_items WHERE order_id = ?1 ORDER BY id")
       .bind(id)
       .all<OrderItemRow>(),
@@ -396,56 +447,194 @@ export const getOrderDetail = async (env: Env, id: string) => {
     )
       .bind(id)
       .all<OrderStatusHistoryRow>(),
+    // Solo los pedidos de Mercado Pago tienen pagos que mostrar.
+    order.payment_method === "mercado_pago"
+      ? getOrderPayments(env, id)
+      : Promise.resolve({ payments: [], movements: [], refundHistory: [] }),
   ]);
 
-  return { order, items: items.results, history: history.results };
+  return {
+    order,
+    items: items.results,
+    history: history.results,
+    payments: mercadoPago.payments,
+    refundMovements: mercadoPago.movements,
+    refundHistory: mercadoPago.refundHistory,
+  };
 };
 
 export type StatusUpdateFailure =
   | { code: "pedido_no_encontrado" }
   | { code: "transicion_invalida"; permitidos: string[] };
 
+export interface StatusUpdateOptions {
+  actor?: OrderActor;
+  /**
+   * Solo si el pedido sigue en `nuevo` y sin pagar. Es lo que exige el cron al
+   * cancelar por vencimiento: desde `pago_confirmado` también se puede
+   * cancelar, y sin esto un pago confirmado por otra vía entre la consulta y
+   * la cancelación terminaría cancelado.
+   */
+  expectUnpaid?: boolean;
+  /**
+   * Solo si el dinero del pedido sigue en esta versión: la que dejó la
+   * consulta a Mercado Pago sobre la que se decidió cancelar.
+   */
+  expectStamp?: string | null;
+}
+
+interface CurrentOrder {
+  status: string;
+  payment_method: string;
+  paid_at: string | null;
+  created_at: string;
+  mp_order_id: string | null;
+  mp_state_stamp: string | null;
+  mp_audit_step: number;
+}
+
 /**
  * Valida la transición contra el flujo del método de pago del pedido —nunca
  * la que mande el panel— y deja rastro en `order_status_history` en el mismo
  * lote que el cambio de estado.
+ *
+ * Cancelar un pedido de Mercado Pago también toca su dinero, y eso va en el
+ * mismo lote: cada pago aprobado queda con reembolso adeudado, recalculado
+ * desde sus movimientos, y la versión del dinero cambia. El lote exige la
+ * versión que se leyó, así que si una consulta a Mercado Pago aplicó algo en
+ * medio, no cancela y la ruta responde 409 para que el panel recargue.
  */
 export const updateOrderStatus = async (
   env: Env,
   id: string,
   to: string,
   now: Date,
+  options: StatusUpdateOptions = {},
 ): Promise<StatusUpdateFailure | { ok: true }> => {
+  const actor = options.actor ?? "negocio";
   const current = await env.DB.prepare(
-    "SELECT status, payment_method FROM orders WHERE id = ?1",
+    `SELECT status, payment_method, paid_at, created_at, mp_order_id,
+            mp_state_stamp, mp_audit_step
+       FROM orders WHERE id = ?1`,
   )
     .bind(id)
-    .first<{ status: string; payment_method: string }>();
+    .first<CurrentOrder>();
 
   if (!current) return { code: "pedido_no_encontrado" };
 
   const allowed = nextStatuses(
-    current.payment_method as (typeof PAYMENT_METHODS)[number],
+    current.payment_method as PaymentMethod,
     current.status,
   );
   if (!allowed.includes(to)) {
     return { code: "transicion_invalida", permitidos: allowed };
   }
+  if (
+    (options.expectUnpaid &&
+      (current.status !== "nuevo" || current.paid_at !== null)) ||
+    (options.expectStamp !== undefined &&
+      options.expectStamp !== current.mp_state_stamp)
+  ) {
+    return { code: "transicion_invalida", permitidos: [] };
+  }
 
-  // Las dos instrucciones exigen que el pedido siga en el estado que se leyó
-  // (FMC-0055): si otro cambio llegó en medio, ninguna aplica y no se pisa.
   const timestamp = now.toISOString();
-  const [, updated] = await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO order_status_history (order_id, from_status, to_status, changed_at)
-       SELECT ?1, ?2, ?3, ?4
-        WHERE EXISTS (SELECT 1 FROM orders WHERE id = ?1 AND status = ?2)`,
-    ).bind(id, current.status, to, timestamp),
-    env.DB.prepare(
-      "UPDATE orders SET status = ?3 WHERE id = ?1 AND status = ?2",
-    ).bind(id, current.status, to),
-  ]);
+  const moneyChange =
+    to === CANCELLED && current.payment_method === "mercado_pago";
 
+  if (!moneyChange) {
+    // Las dos instrucciones exigen que el pedido siga en el estado que se leyó
+    // (FMC-0055): si otro cambio llegó en medio, ninguna aplica y no se pisa.
+    const [, updated] = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO order_status_history (order_id, from_status, to_status, changed_at, actor)
+         SELECT ?1, ?2, ?3, ?4, ?5
+          WHERE EXISTS (SELECT 1 FROM orders WHERE id = ?1 AND status = ?2)`,
+      ).bind(id, current.status, to, timestamp, actor),
+      env.DB.prepare(
+        "UPDATE orders SET status = ?3 WHERE id = ?1 AND status = ?2",
+      ).bind(id, current.status, to),
+    ]);
+    return updated.meta.changes === 0
+      ? { code: "transicion_invalida", permitidos: [] }
+      : { ok: true };
+  }
+
+  // Cancelar un pedido que Mercado Pago ya cobró deja sus pagos con reembolso
+  // adeudado: el dinero no puede quedarse sin rastro.
+  const money = await loadMoneyState(env, id);
+  const refunds = planRefunds({
+    payments: money.payments.map((payment) => ({
+      id: payment.id,
+      amount: payment.amount,
+      refunded: payment.refunded_amount,
+      paid: isPaidMpPayment(payment.status, payment.status_detail),
+    })),
+    stored: money.payments,
+    movements: money.movements,
+    reasonFor: () => "pedido_cancelado",
+    now,
+  });
+
+  // Quién cancela decide qué sigue. El negocio puede cancelar justo cuando
+  // entraba un pago, así que se vuelve a mirar la orden de inmediato. El cron
+  // cancela después de una consulta confiable: ya no hay nada que conciliar, y
+  // queda la vigilancia posterior al cierre.
+  const recheck = actor !== "cron" && current.mp_order_id !== null;
+  const audit =
+    !recheck && current.mp_order_id !== null && current.mp_audit_step === 0
+      ? nextAudit(0, now.getTime())
+      : null;
+
+  const stamp = crypto.randomUUID();
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `INSERT INTO order_status_history (order_id, from_status, to_status, changed_at, actor)
+       SELECT ?1, ?2, ?3, ?4, ?5
+        WHERE EXISTS (
+          SELECT 1 FROM orders
+           WHERE id = ?1 AND status = ?2 AND mp_state_stamp IS ?6
+             AND (?7 = 0 OR paid_at IS NULL))`,
+    ).bind(
+      id,
+      current.status,
+      to,
+      timestamp,
+      actor,
+      current.mp_state_stamp,
+      options.expectUnpaid ? 1 : 0,
+    ),
+    env.DB.prepare(
+      `UPDATE orders
+          SET status = ?3, mp_state_stamp = ?5,
+              mp_next_check_at = ?6, mp_check_kind = ?7,
+              mp_audit_next_at = COALESCE(?8, mp_audit_next_at),
+              mp_audit_step = COALESCE(?9, mp_audit_step)
+        WHERE id = ?1 AND status = ?2 AND mp_state_stamp IS ?4
+          AND (?10 = 0 OR paid_at IS NULL)`,
+    ).bind(
+      id,
+      current.status,
+      to,
+      current.mp_state_stamp,
+      stamp,
+      recheck ? timestamp : null,
+      recheck ? "incierto" : null,
+      audit?.at ? new Date(audit.at).toISOString() : null,
+      audit?.step ?? null,
+      options.expectUnpaid ? 1 : 0,
+    ),
+    ...refundStatements(env, {
+      orderId: id,
+      stamp,
+      plan: refunds,
+      actor,
+      now,
+      verified: false,
+    }),
+  ];
+
+  const [, updated] = await env.DB.batch(statements);
   if (updated.meta.changes === 0) {
     return { code: "transicion_invalida", permitidos: [] };
   }

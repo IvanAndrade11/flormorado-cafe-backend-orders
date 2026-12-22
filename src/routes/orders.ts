@@ -9,6 +9,16 @@ import {
   fetchCatalog,
 } from "@/services/catalog";
 import {
+  findMpOrder,
+  findMpOrderByKey,
+  finishSync,
+  freshMpOrder,
+  paymentExpiresAt,
+  paymentUrl,
+  storedPaymentState,
+  syncOrderPayment,
+} from "@/services/mpOrders";
+import {
   buildOrderId,
   findByIdempotencyKey,
   persistOrder,
@@ -38,15 +48,23 @@ type ExistingOrder = NonNullable<
 >;
 
 // Un reintento del navegador recibe exactamente lo mismo que la primera
-// respuesta, instrucciones de pago incluidas: puede que la primera nunca le
-// haya llegado.
-const alreadyCreated = (env: Env, order: ExistingOrder) => ({
-  orderId: order.id,
-  total: order.total,
-  preciosVerificados: order.prices_verified === 1,
-  yaExistia: true,
-  instruccionesPago: breBInstructions(env, order.payment_method),
-});
+// respuesta, instrucciones o enlace de pago incluidos: puede que la primera
+// nunca le haya llegado.
+const alreadyCreated = async (env: Env, order: ExistingOrder, now: Date) => {
+  const mpOrder =
+    order.payment_method === "mercado_pago"
+      ? await findMpOrder(env, order.id)
+      : null;
+
+  return {
+    orderId: order.id,
+    total: order.total,
+    preciosVerificados: order.prices_verified === 1,
+    yaExistia: true,
+    instruccionesPago: breBInstructions(env, order.payment_method),
+    ...(mpOrder ? { pagoUrl: await paymentUrl(env, mpOrder, now) } : {}),
+  };
+};
 
 orders.post("/", async (c) => {
   const body = await c.req.json().catch(() => null);
@@ -73,7 +91,15 @@ orders.post("/", async (c) => {
   // Si el navegador reintenta por un fallo de red, devolvemos el pedido que ya
   // se creó en lugar de crear uno nuevo.
   const existing = await findByIdempotencyKey(c.env, request.idempotencyKey);
-  if (existing) return c.json(alreadyCreated(c.env, existing));
+  if (existing)
+    return c.json(await alreadyCreated(c.env, existing, new Date()));
+
+  // Sin token no hay pasarela: se rechaza antes de guardar nada, para no dejar
+  // un pedido que nadie podrá pagar.
+  const viaMercadoPago = request.payment.method === "mercado_pago";
+  if (viaMercadoPago && !c.env.MP_ACCESS_TOKEN) {
+    return c.json({ error: "pasarela_no_disponible" }, 503);
+  }
 
   // Turnstile va después de la búsqueda anterior: un reintento de un pedido ya
   // creado no necesita volver a demostrar nada, y su token ya se gastó.
@@ -119,6 +145,12 @@ orders.post("/", async (c) => {
       error instanceof CatalogUnavailableError ||
       error instanceof CatalogShapeError
     ) {
+      // Un cobro automático no puede tomar el camino degradado: con BRE-B o
+      // contraentrega una persona revisa el monto antes de despachar, pero
+      // Mercado Pago cobraría el precio del navegador sin que nadie lo mire.
+      if (viaMercadoPago) {
+        return c.json({ error: "catalogo_no_disponible" }, 503);
+      }
       priced = priceFromClient(request);
       pricesVerified = false;
     } else {
@@ -152,6 +184,36 @@ orders.post("/", async (c) => {
         accountId: sessionAccount?.id ?? null,
         now,
       });
+
+      // Con Mercado Pago no hay correo todavía: sale cuando se aprueba el
+      // pago. Si la pasarela no responde, el pedido queda guardado y la
+      // tienda pide el enlace otra vez desde /checkout/pago.
+      if (viaMercadoPago) {
+        const pagoUrl = await paymentUrl(
+          c.env,
+          freshMpOrder({
+            id: orderId,
+            created_at: now.toISOString(),
+            idempotency_key: request.idempotencyKey,
+            customer_name: request.contact.name,
+            customer_surname: request.contact.surname,
+            email: request.contact.email,
+            phone: request.contact.phone,
+            total: priced.totals.total,
+          }),
+          now,
+        );
+
+        return c.json(
+          {
+            orderId,
+            total: priced.totals.total,
+            preciosVerificados: pricesVerified,
+            pagoUrl,
+          },
+          201,
+        );
+      }
 
       // El correo sale en segundo plano: el pedido ya está guardado, así que
       // hacer esperar al cliente por Resend solo aumentaría la probabilidad de
@@ -196,9 +258,56 @@ orders.post("/", async (c) => {
       // —reintentamos— o el navegador mandó dos veces la misma llave y ganó la
       // otra petición, en cuyo caso devolvemos ese pedido.
       const raced = await findByIdempotencyKey(c.env, request.idempotencyKey);
-      if (raced) return c.json(alreadyCreated(c.env, raced));
+      if (raced) return c.json(await alreadyCreated(c.env, raced, now));
     }
   }
 
   return c.json({ error: "no_se_pudo_registrar" }, 503);
+});
+
+/**
+ * Estado del pago de un pedido de Mercado Pago, para la página a la que vuelve
+ * el comprador. La llave de idempotencia hace de credencial, y la respuesta no
+ * lleva datos personales. Consulta a Mercado Pago mientras el pedido siga sin
+ * pagar —así se confirma aunque el webhook no llegue— y, si se puede volver a
+ * intentar, devuelve el enlace de la misma orden y hasta cuándo sirve. Si
+ * Mercado Pago no respondió completo, no hay enlace: el pedido podría estar
+ * pagado, y ofrecerlo invitaría a pagar dos veces.
+ */
+orders.get("/:id/pago", async (c) => {
+  const key = c.req.query("llave") ?? "";
+  const id = c.req.param("id");
+  const found = key ? await findMpOrderByKey(c.env, id, key) : null;
+  if (!found) return c.json({ error: "pedido_no_encontrado" }, 404);
+
+  const now = new Date();
+  let order = found;
+  let state = storedPaymentState(order);
+  let verified = true;
+
+  if (order.status === "nuevo" && !order.paid_at) {
+    const sync = await syncOrderPayment(c.env, order, "pasarela", now);
+    state = sync.state;
+    verified = sync.trusted;
+    if (sync.queued) {
+      c.executionCtx.waitUntil(finishSync(c.env, order, sync, now));
+    }
+    // La orden pudo cambiar el pedido, aquí o por otra vía a la vez.
+    if (sync.reached) {
+      order = (await findMpOrderByKey(c.env, id, key)) ?? order;
+      if (order.paid_at) state = "aprobado";
+    }
+  }
+
+  const retry = verified && (state === "sin_pago" || state === "rechazado");
+  const payable = order.status === "nuevo" && !order.paid_at;
+
+  return c.json({
+    pedido: order.id,
+    estado: order.status,
+    estadoPago: state,
+    total: order.total,
+    pagoUrl: retry ? await paymentUrl(c.env, order, now) : null,
+    pagoVence: payable ? paymentExpiresAt(order) : null,
+  });
 });

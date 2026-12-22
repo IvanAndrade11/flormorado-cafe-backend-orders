@@ -1,12 +1,14 @@
 import { Hono } from "hono";
 
 import { orderStatusUpdateSchema } from "@/schemas/admin";
+import { closeCancelledMpOrder } from "@/services/mpOrders";
 import {
   getOrderDetail,
   listOrders,
   updateOrderStatus,
 } from "@/services/orders";
 import type { Env } from "@/types/env";
+import { CANCELLED } from "@/utils/constants";
 
 export const adminOrders = new Hono<{ Bindings: Env }>();
 
@@ -21,12 +23,14 @@ adminOrders.get("/", async (c) => {
   const offset = Math.max(Number(c.req.query("offset")) || 0, 0);
   const q = c.req.query("q")?.trim() || undefined;
   const status = c.req.query("status")?.trim() || undefined;
+  const refund = c.req.query("reembolso")?.trim() || undefined;
 
   const { orders, total } = await listOrders(c.env, {
     limit,
     offset,
     q,
     status,
+    refund,
   });
 
   return c.json({ pedidos: orders, total });
@@ -62,6 +66,11 @@ adminOrders.patch("/:id/status", async (c) => {
       },
       httpStatus,
     );
+  }
+
+  // El enlace de pago sigue abierto en Mercado Pago aunque el pedido ya no.
+  if (parsed.data.status === CANCELLED) {
+    c.executionCtx.waitUntil(closeCancelledMpOrder(c.env, c.req.param("id")));
   }
 
   return c.json({ ok: true });

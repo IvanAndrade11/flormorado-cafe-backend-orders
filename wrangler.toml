@@ -24,6 +24,10 @@ BREB_HOLDER = "Flormorado Cafe"
 # tienda en cada deploy a partir del mismo products.json con que pinta los
 # productos, así que no hay una segunda copia que mantener.
 CATALOG_URL = "https://flormoradocafe.com/catalogo.json"
+# A dónde vuelve el comprador desde Mercado Pago (FMC-0049): /checkout/pago de
+# la tienda. Mercado Pago descarta las direcciones sin https, así que en local
+# (`.dev.vars`, http://localhost:4321) el comprador vuelve por su cuenta.
+STORE_BASE_URL = "https://flormoradocafe.com"
 
 [[d1_databases]]
 binding = "DB"
@@ -34,8 +38,12 @@ migrations_dir = "migrations"
 # Los Cron Triggers corren en UTC y Colombia es UTC−5 sin horario de verano,
 # así que "cada hora de 8am a 8pm" son las horas 13–23 y 0–1 en UTC. Escrito
 # como `0 8-20 * * *` se ejecutaría de 3am a 3pm hora Colombia.
+#
+# El segundo es el cron de pagos de Mercado Pago (FMC-0049): cada 15 minutos
+# todo el día, en su propia invocación para no compartir con el resumen el
+# cupo de 50 consultas a D1. `src/index.ts` los distingue por este texto.
 [triggers]
-crons = ["0 13-23,0-1 * * *"]
+crons = ["0 13-23,0-1 * * *", "*/15 * * * *"]
 
 # Límites de tasa (FMC-0021). Cloudflare los cuenta por ubicación y de forma
 # eventualmente consistente, así que frenan el abuso pero no son contabilidad

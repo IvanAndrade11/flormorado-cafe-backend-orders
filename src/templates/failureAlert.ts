@@ -13,6 +13,23 @@ export interface FailedOrder {
   failures: string[];
 }
 
+// Un aviso al negocio sobre el dinero de un pedido de Mercado Pago (cobro
+// doble, pago en pedido cancelado, reembolso o pago atascado) que no salió
+// después de todos sus intentos.
+export interface FailedPaymentNotice {
+  id: number;
+  createdAt: string;
+  kind: string;
+  ref: string;
+  failure: string;
+}
+
+const NOTICE_LABELS: Record<string, string> = {
+  reembolso_pendiente: "Pago por reembolsar",
+  recordatorio_reembolso: "Recordatorio de reembolso",
+  pago_atascado: "Pago atascado",
+};
+
 export interface FailedContactMessage {
   id: number;
   createdAt: string;
@@ -70,9 +87,21 @@ const messageBlock = (message: FailedContactMessage) => `
     </tr>
   </table>`;
 
+const noticeBlock = (notice: FailedPaymentNotice) => `
+  <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="margin-bottom:14px;border:1px solid ${RULE};border-left:3px solid ${WARN};border-radius:0 8px 8px 0">
+    <tr>
+      <td style="padding:12px 16px">
+        <div style="color:${PLUM};font-size:16px;font-weight:700">${escape(NOTICE_LABELS[notice.kind] ?? notice.kind)} &middot; ${escape(notice.ref)}</div>
+        <div style="color:${MUTED};font-size:13px;margin-top:2px">${timeInColombia(notice.createdAt)}</div>
+        <div style="margin-top:8px;color:${INK};font-size:13px;font-family:ui-monospace,Menlo,Consolas,monospace">${escape(notice.failure)}</div>
+      </td>
+    </tr>
+  </table>`;
+
 export const failureAlertHtml = (
   orders: FailedOrder[],
   messages: FailedContactMessage[],
+  notices: FailedPaymentNotice[] = [],
 ) => `<!doctype html>
 <html lang="es">
 <body style="margin:0;padding:24px 12px;background:#fff6e6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
@@ -92,6 +121,16 @@ export const failureAlertHtml = (
       <td style="padding:20px 0 0">
         <div style="color:${MUTED};font-size:11px;letter-spacing:1px;text-transform:uppercase;font-weight:700;margin-bottom:8px">Pedidos — escríbele al cliente por WhatsApp para confirmar</div>
         ${orders.map(orderBlock).join("")}
+      </td>
+    </tr>`
+        : ""
+    }
+    ${
+      notices.length > 0
+        ? `<tr>
+      <td style="padding:20px 0 0">
+        <div style="color:${MUTED};font-size:11px;letter-spacing:1px;text-transform:uppercase;font-weight:700;margin-bottom:8px">Avisos de Mercado Pago — revisa los pagos del pedido en el panel</div>
+        ${notices.map(noticeBlock).join("")}
       </td>
     </tr>`
         : ""

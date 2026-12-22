@@ -28,14 +28,22 @@ export const DELIVERY_CITIES = Object.keys(CITY_LABELS) as [
 export const PAYMENT_LABELS = {
   cash_on_delivery: "Pago contraentrega",
   bre_b: "Llave BRE-B",
+  mercado_pago: "Tarjeta, PSE o Bancolombia (Mercado Pago)",
 } as const;
 
 export const DOCUMENT_TYPES = ["CC", "CE", "NIT", "PA"] as const;
 
-export const PAYMENT_METHODS = ["cash_on_delivery", "bre_b"] as const;
+export const PAYMENT_METHODS = [
+  "cash_on_delivery",
+  "bre_b",
+  "mercado_pago",
+] as const;
+
+export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 
 // En contraentrega el pago ocurre al entregar, así que 'pago_confirmado' no
-// aplica: solo tiene sentido cuando hay una transferencia BRE-B que verificar.
+// aplica: solo tiene sentido cuando hay un pago que verificar, sea una
+// transferencia BRE-B o un cobro de Mercado Pago.
 export const ORDER_FLOW = {
   cash_on_delivery: ["nuevo", "en_preparacion", "por_entregar", "entregado"],
   bre_b: [
@@ -45,9 +53,76 @@ export const ORDER_FLOW = {
     "por_entregar",
     "entregado",
   ],
+  mercado_pago: [
+    "nuevo",
+    "pago_confirmado",
+    "en_preparacion",
+    "por_entregar",
+    "entregado",
+  ],
 } as const;
 
 export const CANCELLED = "cancelado" as const;
+
+// Quién cambió el estado, para el historial (`migrations/0014`): el negocio
+// desde el panel, la pasarela (webhook o regreso del comprador), el cron, o
+// el cliente.
+export const ORDER_ACTORS = ["negocio", "pasarela", "cron", "cliente"] as const;
+
+export type OrderActor = (typeof ORDER_ACTORS)[number];
+
+// `email_status` de un pedido de Mercado Pago sin pagar: la confirmación sale
+// cuando se aprueba el pago, y hasta entonces no hay correo que alertar.
+export const EMAIL_AWAITING_PAYMENT = "espera_pago";
+
+// Reembolsos de Mercado Pago (`migrations/0014`). Se hacen a mano en el panel
+// de Mercado Pago; aquí queda su rastro, por pago y no por pedido, porque un
+// pedido puede tener más de un pago aprobado. Es aparte del estado del pedido:
+// ese dice qué pasa con el café, y este qué pasa con el dinero.
+//
+// Lo que confirma Mercado Pago (`refund_status`) y la situación comercial
+// (`refund_case`) van por separado: «el negocio dice que reembolsó» no es lo
+// mismo que «Mercado Pago lo confirma». Los dos se derivan de los movimientos
+// (`refund_movements`) y de lo reembolsado acumulado; nadie los escribe a mano.
+
+/** Lo que Mercado Pago confirma frente a lo adeudado. */
+export const REFUND_STATUSES = [
+  "pendiente",
+  "parcial",
+  "realizado",
+  // Para cuando los reembolsos se pidan por la API de Mercado Pago.
+  "solicitado",
+] as const;
+
+export type RefundStatus = (typeof REFUND_STATUSES)[number];
+
+/** La situación comercial del reembolso, a partir del saldo. */
+export const REFUND_CASES = [
+  "abierto",
+  "por_verificar",
+  "resuelto",
+  "excedido",
+] as const;
+
+export type RefundCase = (typeof REFUND_CASES)[number];
+
+export const REFUND_REASONS = [
+  "pedido_cancelado",
+  "pago_duplicado",
+  "solicitud_cliente",
+] as const;
+
+export type RefundReason = (typeof REFUND_REASONS)[number];
+
+export const REFUND_MOVEMENT_KINDS = [
+  "adeudado",
+  "devuelto_fuera",
+  "condonado",
+  "declarado_mp",
+  "intento_fallido",
+] as const;
+
+export type RefundMovementKind = (typeof REFUND_MOVEMENT_KINDS)[number];
 
 export const ORDER_STATUSES = [
   "nuevo",
@@ -65,10 +140,16 @@ export const ORDER_STATUSES = [
  * panel, igual que nunca se confía en el total que manda el navegador.
  */
 export const nextStatuses = (
-  paymentMethod: (typeof PAYMENT_METHODS)[number],
+  paymentMethod: PaymentMethod,
   current: string,
 ): string[] => {
   if (current === CANCELLED) return [];
+
+  // El pago con Mercado Pago lo confirma solo la pasarela: el panel no puede
+  // dar por pagado un pedido que Mercado Pago no ha aprobado.
+  if (paymentMethod === "mercado_pago" && current === "nuevo") {
+    return [CANCELLED];
+  }
 
   const flow: readonly string[] = ORDER_FLOW[paymentMethod];
   const index = flow.indexOf(current);

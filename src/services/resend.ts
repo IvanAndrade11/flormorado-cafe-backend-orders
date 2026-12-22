@@ -7,6 +7,10 @@ export interface SendArgs {
   subject: string;
   html: string;
   replyTo?: string;
+  // Resend guarda la llave 24 horas y, si llega repetida con el mismo cuerpo,
+  // devuelve el correo que ya aceptó en vez de mandarlo otra vez. La usa el
+  // outbox para reintentar sin duplicar.
+  idempotencyKey?: string;
 }
 
 export type SendResult =
@@ -26,6 +30,9 @@ export const sendEmail = async (args: SendArgs): Promise<SendResult> => {
       headers: {
         Authorization: `Bearer ${args.apiKey}`,
         "Content-Type": "application/json",
+        ...(args.idempotencyKey
+          ? { "Idempotency-Key": args.idempotencyKey }
+          : {}),
       },
       body: JSON.stringify({
         from: args.from,

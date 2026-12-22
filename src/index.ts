@@ -14,10 +14,15 @@ import {
   contact,
   health,
   orders,
+  webhooks,
 } from "@/routes";
 import { sendFailureAlerts } from "@/services/alerts";
 import { sendPendingDigest } from "@/services/digest";
+import { runPaymentsCron } from "@/services/paymentsCron";
 import type { Env } from "@/types/env";
+
+// Tiene que coincidir con el segundo de `crons` en `wrangler.toml`.
+const PAYMENTS_CRON = "*/15 * * * *";
 
 export const app = new Hono<{ Bindings: Env }>();
 
@@ -32,13 +37,14 @@ const parseAllowedOrigins = (env: Env): string[] =>
 // Solo la tienda puede llamar a estos endpoints desde un navegador. `/health`
 // queda abierto a propósito: no expone datos y sirve para verificar el
 // servicio desde cualquier parte. `Authorization` es el token opcional de la
-// cuenta con que el checkout liga el pedido a la sesión (FMC-0053).
+// cuenta con que el checkout liga el pedido a la sesión (FMC-0053). GET es la
+// consulta del pago de Mercado Pago al volver a la tienda (FMC-0049).
 const storeCors = cors({
   origin: (origin, c) => {
     const allowed = parseAllowedOrigins(c.env as Env);
     return allowed.includes(origin) ? origin : null;
   },
-  allowMethods: ["POST", "OPTIONS"],
+  allowMethods: ["GET", "POST", "OPTIONS"],
   allowHeaders: ["Content-Type", "X-Turnstile-Token", "Authorization"],
   maxAge: 86400,
 });
@@ -112,6 +118,10 @@ app.use(
 );
 app.use("/account/*", smallJsonBody);
 
+// Los avisos de Mercado Pago llegan de servidor a servidor: sin CORS ni
+// límite por IP, que podría descartar avisos legítimos. Los protege la firma.
+app.use("/webhooks/*", smallJsonBody);
+
 app.route("/health", health);
 app.route("/orders", orders);
 app.route("/contact", contact);
@@ -120,6 +130,7 @@ app.route("/admin/customers", adminCustomers);
 app.route("/admin/contact-messages", adminContactMessages);
 app.route("/admin/accounts", adminAccounts);
 app.route("/account", account);
+app.route("/webhooks", webhooks);
 
 // Sin esto, un error no controlado devuelve el texto por defecto de Hono. Se
 // registra solo el mensaje —nunca el cuerpo de la petición, que trae datos
@@ -139,12 +150,22 @@ export default {
 
   // Cron `0 13-23,0-1 * * *` (UTC) = cada hora de 8am a 8pm en Colombia.
   // Manda un resumen solo si hay pedidos que el negocio no ha visto, y un aviso
-  // aparte si alguna notificación falló.
+  // aparte si alguna notificación falló. Además revisa los pagos de Mercado
+  // Pago que no llegaron por otra vía (FMC-0049), en su propio trigger: el
+  // presupuesto de cada invocación está en `cronBudget.ts`.
   scheduled: async (
-    _controller: ScheduledController,
+    controller: ScheduledController,
     env: Env,
     ctx: ExecutionContext,
   ) => {
+    // Pagos de Mercado Pago y correos pendientes, cada 15 minutos todo el día:
+    // un PSE o un webhook llegan a cualquier hora. Va en su propio trigger para
+    // tener su propio cupo de consultas por invocación.
+    if (controller.cron === PAYMENTS_CRON) {
+      ctx.waitUntil(runPaymentsCron(env));
+      return;
+    }
+
     ctx.waitUntil(sendPendingDigest(env));
     ctx.waitUntil(sendFailureAlerts(env));
   },
