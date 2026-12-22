@@ -81,6 +81,26 @@ const IN_PROGRESS_SLOW_MS = HOUR;
 // mientras una persona lo revisa.
 const ANOMALY_RECHECK_MS = 2 * HOUR;
 
+// Recordatorio de pago al comprador: una hora después del pedido, si quedan al
+// menos dos para pagarlo. Solo de 8 a. m. a 7 p. m. de Colombia, que está en
+// UTC-5 todo el año; un pedido de la noche lo recibe en la mañana.
+const REMINDER_DELAY_MS = HOUR;
+const REMINDER_MIN_LEFT_MS = 2 * HOUR;
+const REMINDER_FROM_HOUR = 8;
+const REMINDER_UNTIL_HOUR = 19;
+const COLOMBIA_OFFSET_MS = 5 * HOUR;
+
+export const isReminderHour = (now: Date) => {
+  const hour = new Date(now.getTime() - COLOMBIA_OFFSET_MS).getUTCHours();
+  return hour >= REMINDER_FROM_HOUR && hour < REMINDER_UNTIL_HOUR;
+};
+
+/** Entre qué horas se creó un pedido al que ya le toca su recordatorio. */
+export const reminderWindow = (now: Date) => ({
+  createdAfter: now.getTime() - (PAYMENT_WINDOW_MS - REMINDER_MIN_LEFT_MS),
+  createdBefore: now.getTime() - REMINDER_DELAY_MS,
+});
+
 export type CheckKind = "en_curso" | "incierto" | "cierre" | "rutina";
 
 export interface CheckPlan {

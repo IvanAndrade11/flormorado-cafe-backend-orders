@@ -3,8 +3,10 @@ import {
   renderCriticalAlert,
   renderPaymentConfirmation,
   renderPaymentNotice,
+  renderPaymentReminder,
   type RenderedEmail,
 } from "@/services/paymentEmails";
+import { isReminderHour } from "@/services/mpSchedule";
 import { sendEmail } from "@/services/resend";
 import type { Env } from "@/types/env";
 
@@ -21,6 +23,8 @@ import type { Env } from "@/types/env";
 export const OUTBOX_KINDS = [
   // Al cliente, cuando se confirma el pago. `ref`: el pedido.
   "confirmacion_pago",
+  // Al cliente, si a su pedido le falta el pago. `ref`: el pedido.
+  "recordatorio_pago",
   // Al negocio, cuando un pago hay que devolverlo. `ref`: el pago.
   "reembolso_pendiente",
   // Al negocio, cuando un reembolso lleva días pendiente. `ref`: el pago.
@@ -60,9 +64,16 @@ interface ClaimedRow {
   attempts: number;
 }
 
-const render = (env: Env, row: ClaimedRow): Promise<RenderedEmail | null> => {
+const render = (
+  env: Env,
+  row: ClaimedRow,
+  now: Date,
+): Promise<RenderedEmail | null> => {
   if (row.kind === "confirmacion_pago") {
     return renderPaymentConfirmation(env, row.ref);
+  }
+  if (row.kind === "recordatorio_pago") {
+    return renderPaymentReminder(env, row.ref, now);
   }
   if (row.kind === "alerta_critica") return renderCriticalAlert(env, row.ref);
   return renderPaymentNotice(env, row.kind, row.ref);
@@ -78,7 +89,8 @@ export interface DeliveryOutcome {
  * Envía los correos pendientes que ya tocan, hasta `limit`. Cada fila se
  * reclama con un `UPDATE … RETURNING` condicional antes de enviarse, así que
  * dos ejecuciones simultáneas nunca toman la misma. Una alerta crítica pasa
- * primero, por más correos que haya en fila.
+ * primero, por más correos que haya en fila, y un recordatorio de pago va de
+ * último y solo en su horario: el que se quedó sin salir espera a la mañana.
  */
 export const deliverOutbox = async (
   env: Env,
@@ -94,13 +106,20 @@ export const deliverOutbox = async (
         SET status = 'enviando', attempts = attempts + 1, locked_until = ?2
       WHERE id IN (
         SELECT id FROM outbox
-         WHERE (status = 'pendiente' AND next_attempt_at <= ?1)
-            OR (status = 'enviando' AND locked_until <= ?1)
-         ORDER BY kind = 'alerta_critica' DESC, next_attempt_at
+         WHERE ((status = 'pendiente' AND next_attempt_at <= ?1)
+             OR (status = 'enviando' AND locked_until <= ?1))
+           AND (kind != 'recordatorio_pago' OR ?4 = 1)
+         ORDER BY kind = 'alerta_critica' DESC, kind = 'recordatorio_pago',
+                  next_attempt_at
          LIMIT ?3)
       RETURNING id, kind, ref, dedupe_key, attempts`,
   )
-    .bind(nowIso, new Date(now.getTime() + LOCK_MS).toISOString(), limit)
+    .bind(
+      nowIso,
+      new Date(now.getTime() + LOCK_MS).toISOString(),
+      limit,
+      isReminderHour(now) ? 1 : 0,
+    )
     .all<ClaimedRow>();
 
   if (claimed.length === 0) return outcome;
@@ -169,7 +188,7 @@ export const deliverOutbox = async (
 
     let email: RenderedEmail | null;
     try {
-      email = await render(env, row);
+      email = await render(env, row, now);
     } catch (error) {
       const message = error instanceof Error ? error.message : "error de D1";
       finish(
@@ -181,7 +200,15 @@ export const deliverOutbox = async (
     }
 
     if (!email) {
-      finish(row, "fallido", "no se encontró qué enviar");
+      // Un recordatorio se vuelve a comprobar al enviarlo: si el pedido se pagó
+      // o se canceló mientras esperaba, no sale.
+      finish(
+        row,
+        "fallido",
+        row.kind === "recordatorio_pago"
+          ? "ya no hacía falta"
+          : "no se encontró qué enviar",
+      );
       continue;
     }
 

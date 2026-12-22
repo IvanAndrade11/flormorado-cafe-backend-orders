@@ -23,7 +23,11 @@ import {
   syncOrderPayment,
   type MpOrderRow,
 } from "@/services/mpOrders";
-import { closingTime, type CheckKind } from "@/services/mpSchedule";
+import {
+  closingTime,
+  isReminderHour,
+  type CheckKind,
+} from "@/services/mpSchedule";
 import { updateOrderStatus } from "@/services/orders";
 import {
   DELIVERY_LIMIT,
@@ -31,6 +35,10 @@ import {
   OUTBOX_INSERT,
 } from "@/services/outbox";
 import { evaluateAlerts } from "@/services/paymentAlerts";
+import {
+  advanceReminderChecks,
+  queueReminders,
+} from "@/services/paymentReminders";
 import type { Env } from "@/types/env";
 import { CANCELLED } from "@/utils/constants";
 
@@ -43,10 +51,11 @@ import { CANCELLED } from "@/utils/constants";
  *
  * El orden de una ejecución:
  *   1. el costo estimado de cada operación, de los últimos 7 días;
- *   2. pedidos activos que perdieron su fecha (no debería pasar; abre alerta);
+ *   2. pedidos activos que perdieron su fecha (no debería pasar; abre alerta) y
+ *      los que hay que consultar ya porque les toca recordatorio;
  *   3. lo vencido de cada categoría, hasta 16 por categoría, en una consulta;
  *   4. el reparto entre categorías y la conciliación, con presupuesto;
- *   5. los recordatorios al negocio;
+ *   5. los recordatorios al negocio y al comprador que no ha pagado;
  *   6. lo que quedó pendiente por categoría y, con eso, las alertas;
  *   7. el outbox, que corre siempre;
  *   8. el registro de la ejecución.
@@ -335,18 +344,22 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
       budget.estimates.cierre_ejecucion,
     );
 
+  // Sin credenciales, el enlace del recordatorio no llevaría a ninguna parte.
+  const remind = Boolean(raw.MP_ACCESS_TOKEN) && isReminderHour(now);
+
   // 2. Un pedido sin pagar que perdió su fecha no lo vería nadie: se repara y
   // abre una alerta, porque es un error del código.
   let repaired: string[] = [];
   await step("reparar", async () => {
-    const { results } = await env.DB.prepare(
-      `UPDATE orders SET mp_next_check_at = ?1, mp_check_kind = 'incierto'
-        WHERE payment_method = 'mercado_pago' AND status = 'nuevo'
-          AND paid_at IS NULL AND mp_next_check_at IS NULL
-       RETURNING id`,
-    )
-      .bind(now.toISOString())
-      .all<{ id: string }>();
+    const [{ results }] = await env.DB.batch<{ id: string }>([
+      env.DB.prepare(
+        `UPDATE orders SET mp_next_check_at = ?1, mp_check_kind = 'incierto'
+          WHERE payment_method = 'mercado_pago' AND status = 'nuevo'
+            AND paid_at IS NULL AND mp_next_check_at IS NULL
+         RETURNING id`,
+      ).bind(now.toISOString()),
+      ...(remind ? [advanceReminderChecks(env, now)] : []),
+    ]);
     repaired = results.map((row) => row.id);
     if (repaired.length > 0) {
       console.error("conciliacion_sin_fecha", { pedidos: repaired });
@@ -472,8 +485,9 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     steps.conciliar = { categorias: report, cancelados: cancelled };
   });
 
-  // 5. Recordatorios: un pago en curso hace más de 48 horas y un reembolso
-  // abierto hace más de 3 días. Cada uno sale una sola vez (`dedupe_key`).
+  // 5. Recordatorios. Al negocio: un pago en curso hace más de 48 horas y un
+  // reembolso abierto hace más de 3 días. Al comprador: su pedido sin pagar.
+  // Cada uno sale una sola vez (`dedupe_key`).
   if (
     !budget.fitsLimit(
       budget.estimates.recordatorios,
@@ -499,6 +513,7 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
                FROM mp_payments p
               WHERE p.refund_case = 'abierto' AND p.refund_opened_at < ?2`,
           ).bind(now.toISOString(), iso(now.getTime() - REFUND_REMINDER_MS)),
+          ...(remind ? [queueReminders(env, now)] : []),
         ]),
       ),
     );

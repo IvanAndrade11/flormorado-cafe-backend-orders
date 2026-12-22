@@ -5,11 +5,28 @@
 /** La orden quedó pagada (`status_detail`: `accredited` o `partially_refunded`). */
 export const MP_ORDER_PAID: readonly string[] = ["processed"];
 
+const IN_PROGRESS: readonly string[] = ["action_required", "processing"];
+
+/**
+ * Detalle de `action_required` tras un pago rechazado: la orden espera otro
+ * intento. No hay un pago que pueda aprobarse, así que no cuenta como en curso.
+ */
+const WAITING_RETRY = "waiting_retry";
+
 /** Hay un pago en curso: PSE esperando al banco, revisión manual, 3DS… */
-export const MP_ORDER_IN_PROGRESS: readonly string[] = [
-  "action_required",
-  "processing",
-];
+export const isMpOrderInProgress = (
+  status: string | null,
+  detail: string | null | undefined,
+) =>
+  status !== null && IN_PROGRESS.includes(status) && detail !== WAITING_RETRY;
+
+/** La orden dice que su último pago no se aprobó. */
+export const isMpOrderRejected = (
+  status: string | null,
+  detail: string | null | undefined,
+) =>
+  status === "failed" ||
+  (status === "action_required" && detail === WAITING_RETRY);
 
 /**
  * La orden todavía acepta pagos y se puede cerrar. Ojo: `created` no quiere
@@ -40,14 +57,24 @@ export const isPaidMpPayment = (
  */
 export const MP_PAYMENT_REFUNDED: readonly string[] = ["refunded"];
 
-/** Un pago que todavía puede terminar aprobado. */
-export const MP_PAYMENT_IN_PROGRESS: readonly string[] = [
-  "action_required",
-  "processing",
-  "pending",
-  "in_process",
-  "authorized",
-];
+/** Un pago que todavía puede terminar aprobado, con los nombres de las dos APIs. */
+export const isMpPaymentInProgress = (
+  status: string,
+  detail: string | null | undefined,
+) =>
+  isMpOrderInProgress(status, detail) ||
+  ["pending", "in_process", "authorized"].includes(status);
+
+/**
+ * La página de la tienda que consulta el pago de un pedido y ofrece pagarlo. La
+ * llave es la credencial: con ella basta, sin cuenta ni sesión.
+ */
+export const paymentPageUrl = (
+  storeBaseUrl: string,
+  orderId: string,
+  key: string,
+) =>
+  `${storeBaseUrl}/checkout/pago?${new URLSearchParams({ pedido: orderId, llave: key })}`;
 
 /**
  * Lista para un `IN (…)` de SQL. Solo para estas constantes: nunca para un

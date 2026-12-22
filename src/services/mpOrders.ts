@@ -37,13 +37,15 @@ import type { Env } from "@/types/env";
 import {
   CRITICAL_ANOMALIES,
   CANCELLED,
+  isMpOrderInProgress,
+  isMpOrderRejected,
+  isMpPaymentInProgress,
   isPaidMpPayment,
   MP_ORDER_CLOSED,
-  MP_ORDER_IN_PROGRESS,
   MP_ORDER_OPEN,
   MP_ORDER_PAID,
-  MP_PAYMENT_IN_PROGRESS,
   MP_PAYMENT_REFUNDED,
+  paymentPageUrl,
   type OrderActor,
   type RefundReason,
 } from "@/utils/constants";
@@ -82,6 +84,7 @@ export interface MpOrderRow {
   mp_checkout_url: string | null;
   mp_expires_at: string | null;
   mp_status: string | null;
+  mp_status_detail: string | null;
   mp_state_stamp: string | null;
   mp_updated_at: string | null;
   mp_fingerprint: string | null;
@@ -111,6 +114,7 @@ const MP_ORDER_FIELDS: (keyof MpOrderRow)[] = [
   "mp_checkout_url",
   "mp_expires_at",
   "mp_status",
+  "mp_status_detail",
   "mp_state_stamp",
   "mp_updated_at",
   "mp_fingerprint",
@@ -152,6 +156,7 @@ export const freshMpOrder = (
   mp_checkout_url: null,
   mp_expires_at: null,
   mp_status: null,
+  mp_status_detail: null,
   mp_state_stamp: null,
   mp_updated_at: null,
   mp_fingerprint: null,
@@ -188,15 +193,22 @@ export const findMpOrderByKey = (env: Env, id: string, key: string) =>
     .first<MpOrderRow>();
 
 /** Lo que se sabe del pago sin preguntarle a Mercado Pago. */
-export const storedPaymentState = (order: MpOrderRow): PaymentState => {
+export const storedPaymentState = (
+  order: Pick<
+    MpOrderRow,
+    "paid_at" | "mp_in_progress_since" | "mp_status" | "mp_status_detail"
+  >,
+): PaymentState => {
   if (order.paid_at) return "aprobado";
   if (
     order.mp_in_progress_since ||
-    (order.mp_status && MP_ORDER_IN_PROGRESS.includes(order.mp_status))
+    isMpOrderInProgress(order.mp_status, order.mp_status_detail)
   ) {
     return "pendiente";
   }
-  return order.mp_status === "failed" ? "rechazado" : "sin_pago";
+  return isMpOrderRejected(order.mp_status, order.mp_status_detail)
+    ? "rechazado"
+    : "sin_pago";
 };
 
 // Duración ISO 8601 que pide `expiration_time`, por ejemplo `PT23H59M`.
@@ -214,10 +226,11 @@ const buildOrderRequest = (
   order: MpOrderRow,
   remainingMs: number,
 ): MpOrderRequest => {
-  const returnUrl = `${env.STORE_BASE_URL}/checkout/pago?${new URLSearchParams({
-    pedido: order.id,
-    llave: order.idempotency_key,
-  })}`;
+  const returnUrl = paymentPageUrl(
+    env.STORE_BASE_URL,
+    order.id,
+    order.idempotency_key,
+  );
   const title = `Pedido ${order.id} — Flormorado Café`;
 
   return {
@@ -282,7 +295,6 @@ const openMpOrder = async (
 ): Promise<string | null> => {
   const deadline = paymentDeadline(order.created_at);
   const remaining = deadline - now.getTime();
-  if (remaining < MIN_PAYMENT_TIME_MS) return null;
 
   const result = await createOrder(
     token,
@@ -345,33 +357,57 @@ const openMpOrder = async (
 };
 
 /**
- * Enlace para pagar el pedido, o `null` si ya no se puede pagar: ya está
- * pagado o cancelado, su orden de Mercado Pago venció o se cerró, o Mercado
- * Pago no respondió. Con una orden guardada devuelve su enlace sin llamar a
- * Mercado Pago; nunca abre una segunda.
+ * Si el pedido todavía se puede empezar a pagar: ni pagado ni cancelado, con su
+ * orden de Mercado Pago vigente o, si no alcanzó a abrirse, con tiempo de abrirla.
+ */
+export const canStartPayment = (
+  order: Pick<
+    MpOrderRow,
+    | "status"
+    | "paid_at"
+    | "created_at"
+    | "mp_checkout_url"
+    | "mp_expires_at"
+    | "mp_status"
+  >,
+  now: Date,
+) => {
+  if (order.paid_at || order.status !== "nuevo") return false;
+  if (!order.mp_checkout_url) {
+    return (
+      paymentDeadline(order.created_at) - now.getTime() >= MIN_PAYMENT_TIME_MS
+    );
+  }
+
+  const closed =
+    order.mp_status !== null && MP_ORDER_CLOSED.includes(order.mp_status);
+  const expired =
+    order.mp_expires_at !== null &&
+    now.getTime() >= Date.parse(order.mp_expires_at);
+  return !closed && !expired;
+};
+
+/**
+ * Enlace para pagar el pedido, o `null` si ya no se puede pagar o Mercado Pago
+ * no respondió. Con una orden guardada devuelve su enlace sin llamar a Mercado
+ * Pago; nunca abre una segunda.
  */
 export const paymentUrl = async (
   env: Env,
   order: MpOrderRow,
   now: Date,
 ): Promise<string | null> => {
-  if (!env.MP_ACCESS_TOKEN) return null;
-  if (order.paid_at || order.status !== "nuevo") return null;
+  if (!env.MP_ACCESS_TOKEN || !canStartPayment(order, now)) return null;
 
-  if (order.mp_checkout_url) {
-    const closed =
-      order.mp_status !== null && MP_ORDER_CLOSED.includes(order.mp_status);
-    const expired =
-      order.mp_expires_at !== null &&
-      now.getTime() >= Date.parse(order.mp_expires_at);
-    return closed || expired ? null : order.mp_checkout_url;
-  }
-
-  return openMpOrder(env, env.MP_ACCESS_TOKEN, order, now);
+  return (
+    order.mp_checkout_url ?? openMpOrder(env, env.MP_ACCESS_TOKEN, order, now)
+  );
 };
 
 /** La hora hasta la que se puede empezar a pagar el pedido. */
-export const paymentExpiresAt = (order: MpOrderRow) =>
+export const paymentExpiresAt = (
+  order: Pick<MpOrderRow, "created_at" | "mp_expires_at">,
+) =>
   order.mp_expires_at ??
   new Date(paymentDeadline(order.created_at)).toISOString();
 
@@ -478,7 +514,7 @@ const hasOperationNumber = (
  */
 const situationOf = (status: string, detail: string | null | undefined) => {
   if (isPaidMpPayment(status, detail)) return "pagado";
-  if (MP_PAYMENT_IN_PROGRESS.includes(status)) return "en_curso";
+  if (isMpPaymentInProgress(status, detail)) return "en_curso";
   return MP_PAYMENT_REFUNDED.includes(status) ? "reembolsado" : "cerrado";
 };
 
@@ -762,9 +798,9 @@ interface Verdict {
  */
 const readVerdict = (mp: MpOrder, parsed: ParsedOrder): Verdict => {
   const inProgress =
-    MP_ORDER_IN_PROGRESS.includes(mp.status) ||
+    isMpOrderInProgress(mp.status, mp.status_detail) ||
     parsed.payments.some((payment) =>
-      MP_PAYMENT_IN_PROGRESS.includes(payment.status),
+      isMpPaymentInProgress(payment.status, payment.statusDetail),
     );
   const paid = parsed.payments.some((payment) =>
     isPaidMpPayment(payment.status, payment.statusDetail),
@@ -773,7 +809,8 @@ const readVerdict = (mp: MpOrder, parsed: ParsedOrder): Verdict => {
     ? "aprobado"
     : inProgress
       ? "pendiente"
-      : mp.status === "failed" || parsed.payments.length > 0
+      : isMpOrderRejected(mp.status, mp.status_detail) ||
+          parsed.payments.length > 0
         ? "rechazado"
         : "sin_pago";
 
@@ -1379,7 +1416,7 @@ const reconcile = async (
   }
 
   await recordFailure(env, order, now);
-  const inProgress = MP_ORDER_IN_PROGRESS.includes(mp.status);
+  const inProgress = isMpOrderInProgress(mp.status, mp.status_detail);
   return outcome(order, {
     ...(inProgress && !order.paid_at ? { state: "pendiente" as const } : {}),
     inProgress,

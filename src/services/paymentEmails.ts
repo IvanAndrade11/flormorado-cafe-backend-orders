@@ -1,3 +1,4 @@
+import { paymentDeadline } from "@/services/mpSchedule";
 import {
   criticalAlertHtml,
   criticalAlertSubject,
@@ -11,8 +12,19 @@ import {
   paymentNoticeSubject,
   type PaymentNoticeKind,
 } from "@/templates/paymentNotice";
+import {
+  paymentReminderHtml,
+  paymentReminderSubject,
+} from "@/templates/paymentReminder";
 import type { Env } from "@/types/env";
-import type { CITY_LABELS, PricedLine, RefundReason } from "@/utils/constants";
+import {
+  MP_ORDER_CLOSED,
+  paymentPageUrl,
+  sqlList,
+  type CITY_LABELS,
+  type PricedLine,
+  type RefundReason,
+} from "@/utils/constants";
 
 export interface RenderedEmail {
   to: string;
@@ -99,6 +111,80 @@ export const renderPaymentConfirmation = async (
         shipping: order.shipping,
         total: order.total,
       },
+    }),
+  };
+};
+
+/**
+ * Condición sobre `orders o`: al pedido de verdad le falta el pago y tiene
+ * sentido recordarlo. Queda fuera el que tiene un pago en curso o algo que una
+ * persona debe mirar (podría estar pagado), el de alguien que después hizo otro
+ * pedido (lo compraría dos veces) y el de una ficha suprimida.
+ */
+export const AWAITING_PAYMENT = `
+  o.payment_method = 'mercado_pago' AND o.status = 'nuevo' AND o.paid_at IS NULL
+  AND o.mp_in_progress_since IS NULL AND o.mp_anomaly IS NULL
+  AND (o.mp_status IS NULL OR o.mp_status NOT IN (${sqlList(MP_ORDER_CLOSED)}))
+  AND NOT EXISTS (
+    SELECT 1 FROM orders later
+     WHERE later.customer_id = o.customer_id AND later.created_at > o.created_at
+       AND later.status != 'cancelado')
+  AND NOT EXISTS (
+    SELECT 1 FROM customers c
+     WHERE c.id = o.customer_id AND c.suppressed_at IS NOT NULL)`;
+
+/**
+ * El recordatorio al cliente de un pedido sin pagar, con el enlace para volver a
+ * su pago. `null` si mientras esperaba en la fila dejó de hacer falta.
+ */
+export const renderPaymentReminder = async (
+  env: Env,
+  orderId: string,
+  now: Date,
+): Promise<RenderedEmail | null> => {
+  const [orderResult, itemsResult] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT o.id, o.created_at, o.idempotency_key, o.customer_name, o.email,
+              o.total, o.mp_expires_at
+         FROM orders o WHERE o.id = ?1 AND ${AWAITING_PAYMENT}`,
+    ).bind(orderId),
+    env.DB.prepare(
+      "SELECT name, quantity FROM order_items WHERE order_id = ?1 ORDER BY id",
+    ).bind(orderId),
+  ]);
+
+  const order = orderResult.results[0] as
+    | {
+        id: string;
+        created_at: string;
+        idempotency_key: string;
+        customer_name: string;
+        email: string;
+        total: number;
+        mp_expires_at: string | null;
+      }
+    | undefined;
+  if (!order) return null;
+
+  const payUntil = order.mp_expires_at
+    ? Date.parse(order.mp_expires_at)
+    : paymentDeadline(order.created_at);
+  if (payUntil <= now.getTime()) return null;
+
+  return {
+    to: order.email,
+    subject: paymentReminderSubject(order.id),
+    html: paymentReminderHtml({
+      orderId: order.id,
+      name: order.customer_name,
+      items: itemsResult.results as { name: string; quantity: number }[],
+      total: order.total,
+      payUntil: new Date(payUntil),
+      payUrl: paymentPageUrl(
+        env.STORE_BASE_URL,
+        order.id,
+        order.idempotency_key,
+      ),
     }),
   };
 };

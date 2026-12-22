@@ -213,16 +213,23 @@ account.get("/me", customerAuth, async (c) => {
   return c.json({ token, cliente: { correo: current.email, ...perfil } });
 });
 
+const MAX_ORDERS_PAGE = 50;
+
+// Pagina solo si se lo piden: la tienda anterior no manda `limit` ni tiene cómo
+// pedir el resto, y con un tope por defecto perdería de vista los pedidos viejos.
 account.get("/orders", customerAuth, async (c) => {
   const { account: current } = c.get("accountSession");
+  const requested = parseInt(c.req.query("limit") ?? "", 10);
+  const limit = requested > 0 ? Math.min(requested, MAX_ORDERS_PAGE) : null;
+  const offset = Math.max(parseInt(c.req.query("offset") ?? "", 10) || 0, 0);
 
   const now = new Date();
-  const [token, pedidos] = await Promise.all([
+  const [token, { orders, total }] = await Promise.all([
     signSessionToken(c.env, current.id, current.session_version, now),
-    listAccountOrders(c.env, current.id),
+    listAccountOrders(c.env, current.id, { limit, offset }),
   ]);
 
-  return c.json({ token, pedidos });
+  return c.json({ token, pedidos: orders, total });
 });
 
 // El detalle (productos, dirección, desglose) es más pesado que la fila de la
@@ -233,7 +240,7 @@ account.get("/orders/:id", customerAuth, async (c) => {
   const now = new Date();
   const [token, pedido] = await Promise.all([
     signSessionToken(c.env, current.id, current.session_version, now),
-    getAccountOrderDetail(c.env, current.id, c.req.param("id")),
+    getAccountOrderDetail(c.env, current.id, c.req.param("id"), now),
   ]);
 
   if (!pedido) return c.json({ error: "pedido_no_encontrado" }, 404);
