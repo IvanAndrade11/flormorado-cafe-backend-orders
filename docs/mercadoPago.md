@@ -641,53 +641,63 @@ solo en el ambiente de desarrollo.
       Mercado Pago. El 2026-12-22, `FM-20261222-003` (contraentrega) y `-004` (BRE-B)
       quedaron guardados con sus líneas, su total y su correo enviado, y salieron en el
       resumen.
-- [ ] **El flag.** Apagado, el checkout solo ofrece contraentrega y BRE-B. Apagarlo con
-      «Mercado Pago» ya elegido obliga a elegir otra opción.
+- [x] **El flag.** Apagado, el checkout solo ofrece contraentrega y BRE-B. Apagarlo con
+      «Mercado Pago» ya elegido obliga a elegir otra opción (2026-12-22).
 - [x] **Pago aprobado desde la tienda** (`APRO`). Al realizar el pedido, el carrito queda
       vacío y se abre Mercado Pago. Después, `/checkout/pago` en la misma pestaña muestra
       la confirmación completa. El backend confirmó `FM-20261222-005` con un solo correo.
-- [ ] **Pago rechazado, pendiente y abandonado** (`OTHE`, `CONT` y volver sin pagar).
+- [x] **Pago rechazado, pendiente y abandonado** (`OTHE`, `CONT` y volver sin pagar).
       `/checkout/pago` ofrece pagar en el primero y en el tercero, nunca en el segundo.
       Con `OTHE`, `FM-20261222-006` salía «en proceso»; corregido el 2026-12-22 (ver
       `waiting_retry` en la lista siguiente) y pagado después con `APRO` desde «Intentar
       de nuevo», en la misma orden y con un solo correo. Con `CONT`, `-008` queda «en
-      proceso», sin enlace. Falta el abandonado.
+      proceso», sin enlace. El abandonado, `-009`, ofreció pagar y se canceló solo al
+      pasarle las 26 horas.
 - [x] **Un rechazo con URLs de regreso**, como en producción (`OTHE`, ver «Probar con URLs
       de regreso»). `FM-20261222-007` (2026-12-22) quedó igual que sin ellas, en
       `waiting_retry`, y `/checkout/pago` dice «Tu pago no se aprobó». La orden nace con
       `retries.allowed: false`, pero tras el rechazo pasa a `true`. Se pagó después
       con `APRO` en la misma orden: `pago_confirmado`, con un solo correo.
-- [ ] **Volver al pago desde la cuenta.** Un pedido sin pagar dice «Falta el pago» en
+- [x] **Volver al pago desde la cuenta.** Un pedido sin pagar dice «Falta el pago» en
       «Mis pedidos», y su detalle tiene «Continuar con el pago». Uno en proceso (`-008`)
       dice «Pago en proceso» y su botón solo deja ver cómo va. Al pagarlo, el botón
-      desaparece.
+      desaparece. `FM-20261222-007` se pagó así.
 - [ ] **El medio usado, en la cuenta.** Un pedido pagado (`-006`) dice «Tarjeta de
       crédito» en vez de «Tarjeta, PSE o Bancolombia», en la lista y en el detalle; uno
       sin pagar sigue con el texto general. Falta verlo con un PSE y un Bancolombia
       aprobados.
-- [ ] **El recordatorio por correo.** Un pedido con un número de documento que no tenga
+- [x] **El recordatorio por correo.** Un pedido con un número de documento que no tenga
       otro más nuevo, sin pagar. Para no esperar la hora, córrele la fecha y dispara el
       cron de pagos (ver «Para probar el recordatorio»). Llega un correo, su botón abre
-      `/checkout/pago`, y una segunda ejecución del cron no manda otro.
-- [ ] **Mercado Pago apagado en el backend.** Sin `MP_ACCESS_TOKEN`, la tienda pide elegir
-      otro método, conserva el carrito y no crea ningún pedido.
-- [ ] **Estados desde el panel.** Llevar esos dos pedidos hasta «Entregado» y revisar el
-      historial.
-- [ ] **Cancelar desde el panel un pedido de Mercado Pago sin pagar.** Su `pagoUrl` debe
-      dejar de cobrar.
-- [ ] **Cancelar desde el panel uno ya pagado** (`FM-20261221-002`). Su total queda por
-      devolver y la orden se cierra. No sale aviso, porque lo canceló el negocio.
+      `/checkout/pago`, y una segunda ejecución del cron no manda otro. Probado con
+      `FM-20261222-009` (2026-12-22).
+- [x] **Mercado Pago apagado en el backend.** Sin `MP_ACCESS_TOKEN`, la tienda pide elegir
+      otro método, conserva el carrito y no crea ningún pedido (2026-12-22).
+- [x] **Estados desde el panel.** `FM-20261222-003` y `-004` llegaron hasta «Entregado»,
+      con cada paso en el historial (2026-12-22).
+- [x] **Cancelar desde el panel un pedido de Mercado Pago sin pagar.** Su `pagoUrl` debe
+      dejar de cobrar. `FM-20261222-001` y `-002` se cancelaron bien aquí, pero tenían una
+      transferencia de Bancolombia en curso y Mercado Pago no cerró su orden (ver la lista
+      siguiente). Con `-010`, en el que nadie intentó pagar, Mercado Pago cerró la orden
+      medio segundo después y su enlace quedó vencido. **La página de pago que ya estaba
+      abierta sigue mostrando los medios al recargarla, pero no cobra:** con `-011`, pagar
+      desde ella con `APRO` respondió «Lo que querías pagar ya no se encuentra disponible»
+      y no quedó ningún pago.
+- [x] **Cancelar desde el panel uno ya pagado.** `FM-20261222-005` quedó con sus $225.000
+      por devolver y sin aviso, porque lo canceló el negocio. Se devolvió en Mercado Pago,
+      se declaró en el panel y quedó resuelto cuando Mercado Pago lo confirmó.
 - [ ] **Bancolombia y PSE**, un pedido nuevo para cada uno, de lunes a viernes entre 7:00
       y 18:00. Hasta el 2026-12-22 ninguno se ha podido completar en el sandbox (ver la
       lista siguiente).
-- [ ] **Registrar cada movimiento de reembolso desde el panel:** adeudado, declarado,
-      devuelto fuera, condonado, intento fallido y una corrección.
-- [ ] **La advertencia de doble conteo.** Declarar un reembolso y, sin que Mercado Pago lo
-      confirme, registrar la misma cifra como devuelta por fuera.
-- [ ] **Alertas en el panel.** Verlas, marcar una como vista y cerrar una de evento con su
-      nota. `FM-20261221-003` ya sirve: devolvió $25.000 sin nada adeudado, así que la
-      siguiente ejecución del cron abre `reembolso_excedido`; al registrar esos $25.000
-      como adeudados se cierra sola en dos ejecuciones.
+- [x] **Registrar cada movimiento de reembolso desde el panel:** adeudado, declarado,
+      devuelto fuera, condonado, intento fallido y una corrección. En `FM-20261221-002`
+      (2026-12-22): $20.000 adeudados, $8.000 por fuera (corregidos desde $5.000), $2.000
+      condonados y $10.000 declarados, con saldo de $10.000 y en `por_verificar`.
+- [x] **La advertencia de doble conteo.** Con esos $10.000 declarados y sin confirmar,
+      declarar $1.000 más avisó que se devolvía de más, y al cancelar no quedó registrado.
+- [x] **Alertas en el panel** (2026-12-22): verlas, marcarlas como vistas y cerrar una de
+      evento con su nota. La `reembolso_excedido` de `FM-20261221-003` se cerró sola en
+      dos ejecuciones del cron, después de registrar sus $25.000 como adeudados.
 
 ## Pendiente de confirmar en el sandbox
 
@@ -723,7 +733,10 @@ Lo primero, antes que todo lo demás:
       minutos queda rechazada, pero la de `FM-20261222-001` seguía pendiente a los 76 y no
       trae `date_of_expiration`. Importa porque, mientras siga pendiente,
       `/checkout/pago` no deja intentar de nuevo y el cron no cancela el pedido: solo
-      avisa al negocio a las 48 horas.
+      avisa al negocio a las 48 horas. **Cancelar el pedido tampoco cierra su orden:** la de
+      `-002` siguió en `action_required` al cancelarlo y tras el reintento del cron, y la de
+      `-001` al cancelarlo. Si esa transferencia llegara a aprobarse, el dinero queda por
+      devolver y se avisa al negocio, como cualquier pago en un pedido cancelado.
 
 Después:
 
