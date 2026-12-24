@@ -20,8 +20,11 @@ export interface CriticalAlert {
   /** El pago, el pedido, o vacío en una alerta del cron. */
   ref: string;
   orderId: string | null;
+  subscriptionId: string | null;
   amount: number | null;
   since: string | null;
+  /** El motivo, en las alertas que lo distinguen. */
+  reason: string | null;
 }
 
 const timeInColombia = (value: string) =>
@@ -31,10 +34,47 @@ const timeInColombia = (value: string) =>
     timeStyle: "short",
   });
 
+/** Un cobro mensual que la tienda no puede resolver sola. */
+const subscriptionCharge = (
+  alert: CriticalAlert,
+  subscription: string,
+  amount: string,
+) => {
+  if (alert.reason === "suscripcion_cancelada") {
+    return {
+      title: "Se cobró una suscripción que ya estaba cancelada",
+      subject: `⛔ Cobro en la suscripción cancelada ${alert.subscriptionId}`,
+      paragraphs: [
+        `Mercado Pago cobró${amount} de la suscripción ${subscription} después de su cancelación. La tienda creó el pedido <strong>${escape(alert.orderId ?? "sin identificar")}</strong>, porque el dinero entró.`,
+        "<strong>No lo despaches todavía.</strong> Habla con el cliente: si no lo quiere, cancela el pedido en el panel y devuélvele el pago en Mercado Pago. Después cierra la alerta con una nota.",
+      ],
+    };
+  }
+  if (alert.reason === "suscripcion_suprimida") {
+    return {
+      title: "Se cobró una suscripción cuyos datos ya se borraron",
+      subject: `⛔ Cobro en la suscripción ${alert.subscriptionId}, sin datos del cliente`,
+      paragraphs: [
+        `Mercado Pago cobró${amount} de la suscripción ${subscription}, pero los datos del cliente ya se suprimieron y no hay a quién entregarle.`,
+        "Devuelve el pago en Mercado Pago y cierra la alerta en el panel con una nota.",
+      ],
+    };
+  }
+  return {
+    title: "Se cobró una suscripción por un monto que no coincide",
+    subject: `⛔ Cobro con otro monto en la suscripción ${alert.subscriptionId}`,
+    paragraphs: [
+      `Mercado Pago aprobó un cobro${amount} de la suscripción ${subscription}, y no es el valor que el cliente aceptó. La tienda no creó el pedido.`,
+      "Compara el cobro en Mercado Pago con la suscripción en el panel. Según el caso, despacha el pedido a mano o devuelve el pago, y cierra la alerta con una nota.",
+    ],
+  };
+};
+
 /** Qué pasó y qué hacer, sin tecnicismos: lo lee quien atiende la tienda. */
 const content = (alert: CriticalAlert) => {
   const order = `<strong>${escape(alert.orderId ?? "sin identificar")}</strong>`;
   const payment = `<strong>${escape(alert.ref)}</strong>`;
+  const subscription = `<strong>${escape(alert.subscriptionId ?? "sin identificar")}</strong>`;
   const amount =
     alert.amount === null
       ? ""
@@ -69,6 +109,19 @@ const content = (alert: CriticalAlert) => {
         "Si el pedido no ha salido, detenlo. El estado del pedido no cambió solo: revísalo en Mercado Pago y cierra la alerta en el panel con una nota.",
       ],
     };
+  }
+  if (alert.kind === "cobro_sin_pedido") {
+    return {
+      title: "Se cobró una suscripción y no se creó su pedido",
+      subject: `⛔ Cobro sin pedido en la suscripción ${alert.subscriptionId}`,
+      paragraphs: [
+        `Mercado Pago aprobó un cobro mensual${amount} de la suscripción ${subscription}, pero la tienda no ha podido crear el pedido.`,
+        "La tienda lo sigue intentando cada 15 minutos. Si esta alerta sigue abierta en unas horas, hay que revisar el Worker en Cloudflare: el cliente ya pagó su café.",
+      ],
+    };
+  }
+  if (alert.kind === "cobro_suscripcion") {
+    return subscriptionCharge(alert, subscription, amount);
   }
   return {
     title: "La revisión automática de pagos está detenida",

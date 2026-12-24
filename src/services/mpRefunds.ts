@@ -108,6 +108,11 @@ export interface PaymentMoney {
   /** Lo reembolsado acumulado, ya decidido: el nuevo o el guardado. */
   refunded: number;
   paid: boolean;
+  /**
+   * Mercado Pago ya lo reembolsó del todo, así que dejó de contar como pagado.
+   * Solo lo indica la cancelación: ahí esa devolución ya tiene su motivo.
+   */
+  returned?: boolean;
 }
 
 export interface RefundOpen {
@@ -166,7 +171,9 @@ const sameDerived = (a: RefundState | null, b: RefundState) =>
  * Qué reembolsos abrir y cómo queda cada uno. Un pago aprobado con un motivo
  * (`reasonFor`) se abre una sola vez por motivo, por lo que falte hasta su
  * monto: si el negocio corrige después lo adeudado, la corrección se respeta y
- * no se vuelve a abrir. Después se recalcula todo desde los movimientos.
+ * no se vuelve a abrir. Uno ya devuelto (`returned`) se abre solo hasta lo
+ * reembolsado: por más, pediría devolver dinero que ya salió. Después se
+ * recalcula todo desde los movimientos.
  */
 export const planRefunds = (args: {
   payments: PaymentMoney[];
@@ -190,7 +197,11 @@ export const planRefunds = (args: {
       (movement) => movement.payment_id === payment.id,
     );
     const row = stored.get(payment.id);
-    const reason = payment.paid ? args.reasonFor(payment) : null;
+    const reason =
+      payment.paid || payment.returned ? args.reasonFor(payment) : null;
+    const due = payment.paid
+      ? payment.amount
+      : Math.min(payment.amount, payment.refunded);
     let opened: RefundReason | null = null;
 
     if (
@@ -202,7 +213,7 @@ export const planRefunds = (args: {
           movement.reason === reason,
       )
     ) {
-      const amount = payment.amount - computeRefund(payment.refunded, own).owed;
+      const amount = due - computeRefund(payment.refunded, own).owed;
       if (amount > 0) {
         plan.opens.push({ paymentId: payment.id, amount, reason });
         opened = reason;

@@ -13,9 +13,10 @@ export interface FailedOrder {
   failures: string[];
 }
 
-// Un aviso al negocio sobre el dinero de un pedido de Mercado Pago (cobro
-// doble, pago en pedido cancelado, reembolso o pago atascado) que no salió
-// después de todos sus intentos.
+// Un correo que no salió después de todos sus intentos: un aviso al negocio
+// sobre el dinero de un pedido de Mercado Pago (cobro doble, pago en pedido
+// cancelado, reembolso o pago atascado) o la constancia que se le debe al
+// cliente por un cambio en su suscripción.
 export interface FailedPaymentNotice {
   id: number;
   createdAt: string;
@@ -29,6 +30,7 @@ const NOTICE_LABELS: Record<string, string> = {
   recordatorio_reembolso: "Recordatorio de reembolso",
   pago_atascado: "Pago atascado",
   alerta_critica: "Alerta crítica de pagos",
+  evento_suscripcion: "Constancia al cliente de su suscripción",
 };
 
 export interface FailedContactMessage {
@@ -130,7 +132,7 @@ export const failureAlertHtml = (
       notices.length > 0
         ? `<tr>
       <td style="padding:20px 0 0">
-        <div style="color:${MUTED};font-size:11px;letter-spacing:1px;text-transform:uppercase;font-weight:700;margin-bottom:8px">Avisos de Mercado Pago — revisa los pagos del pedido en el panel</div>
+        <div style="color:${MUTED};font-size:11px;letter-spacing:1px;text-transform:uppercase;font-weight:700;margin-bottom:8px">Avisos de pagos y suscripciones — revísalos en el panel</div>
         ${notices.map(noticeBlock).join("")}
       </td>
     </tr>`

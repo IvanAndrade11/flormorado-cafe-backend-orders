@@ -1,3 +1,4 @@
+import { wipeSubscriptionSql } from "@/services/subscriptionSync";
 import type { Env } from "@/types/env";
 
 export interface CustomerListItem {
@@ -229,6 +230,7 @@ const SUPRIMIDO = "(suprimido)";
 export type SuppressOutcome =
   | { code: "cliente_no_encontrado" }
   | { code: "ya_suprimido" }
+  | { code: "suscripcion_activa"; suscripciones: string[] }
   | { code: "suprimido"; mensajesBorrados: number; cuentasCerradas: number };
 
 /**
@@ -241,7 +243,8 @@ export type SuppressOutcome =
  * Desde FMC-0053 también se anonimizan las cuentas que hicieron pedidos de la
  * ficha: la cuenta es un dato personal más (su correo y su historial), y una
  * sesión abierta seguiría mostrando pedidos de una persona que pidió ser
- * olvidada.
+ * olvidada. Sus suscripciones canceladas pierden la copia de sus datos; con una
+ * abierta no se suprime nada hasta que se cancele.
  */
 export const suppressCustomer = async (
   env: Env,
@@ -249,10 +252,17 @@ export const suppressCustomer = async (
   now: Date,
 ): Promise<SuppressOutcome> => {
   const customer = await env.DB.prepare(
-    "SELECT id, email, suppressed_at FROM customers WHERE id = ?1",
+    `SELECT id, email, document_type, document_number, suppressed_at
+       FROM customers WHERE id = ?1`,
   )
     .bind(id)
-    .first<{ id: number; email: string; suppressed_at: string | null }>();
+    .first<{
+      id: number;
+      email: string;
+      document_type: string;
+      document_number: string;
+      suppressed_at: string | null;
+    }>();
 
   if (!customer) return { code: "cliente_no_encontrado" };
   // Repetir la supresión no debe volver a escribir: `suppressed_at` es la fecha
@@ -266,6 +276,29 @@ export const suppressCustomer = async (
     .bind(id)
     .all<{ id: number }>();
   const accountIds = JSON.stringify(accountRows.results.map((row) => row.id));
+
+  // Las suscripciones de sus cuentas y las que llevan su documento, aunque
+  // todavía no hayan creado un pedido (FMC-0049). Con una abierta no se puede
+  // suprimir: Mercado Pago le seguiría cobrando a alguien que aquí ya no existe.
+  const subscriptionRows = await env.DB.prepare(
+    `SELECT id, status FROM subscriptions
+      WHERE account_id IN (SELECT value FROM json_each(?1))
+         OR (document_type = ?2 AND document_number = ?3)`,
+  )
+    .bind(accountIds, customer.document_type, customer.document_number)
+    .all<{ id: string; status: string }>();
+  const open = subscriptionRows.results.filter(
+    (row) => row.status !== "cancelada",
+  );
+  if (open.length > 0) {
+    return {
+      code: "suscripcion_activa",
+      suscripciones: open.map((row) => row.id),
+    };
+  }
+  const subscriptionIds = JSON.stringify(
+    subscriptionRows.results.map((row) => row.id),
+  );
 
   // Todos los correos de la persona: el de la ficha, los de sus pedidos y los
   // de sus cuentas, vigentes o anteriores. Sus mensajes de contacto se borran.
@@ -324,6 +357,12 @@ export const suppressCustomer = async (
       `DELETE FROM contact_messages
         WHERE lower(email) IN (SELECT value FROM json_each(?1))`,
     ).bind(emails),
+    env.DB.prepare(
+      wipeSubscriptionSql(
+        "status = 'cancelada' AND id IN (SELECT value FROM json_each(?1))",
+        "?2",
+      ),
+    ).bind(subscriptionIds, timestamp),
   ]);
 
   return {

@@ -50,3 +50,22 @@ export const fetchCatalog = async (url: string): Promise<Catalog> => {
 
   return result.data;
 };
+
+/**
+ * El catálogo, o `null` si no se pudo leer, para quien sin él no puede seguir
+ * (un cobro automático) o solo pierde un dato (el panel).
+ */
+export const tryFetchCatalog = async (url: string): Promise<Catalog | null> => {
+  try {
+    return await fetchCatalog(url);
+  } catch (error) {
+    if (
+      error instanceof CatalogUnavailableError ||
+      error instanceof CatalogShapeError
+    ) {
+      console.error("catalogo_no_disponible", { error: error.message });
+      return null;
+    }
+    throw error;
+  }
+};

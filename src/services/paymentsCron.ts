@@ -39,6 +39,11 @@ import {
   advanceReminderChecks,
   queueReminders,
 } from "@/services/paymentReminders";
+import type { SubscriptionRow } from "@/services/subscriptions";
+import {
+  dueSubscriptionsStatement,
+  reconcileSubscription,
+} from "@/services/subscriptionSync";
 import type { Env } from "@/types/env";
 import { CANCELLED } from "@/utils/constants";
 
@@ -55,10 +60,11 @@ import { CANCELLED } from "@/utils/constants";
  *      los que hay que consultar ya porque les toca recordatorio;
  *   3. lo vencido de cada categoría, hasta 16 por categoría, en una consulta;
  *   4. el reparto entre categorías y la conciliación, con presupuesto;
- *   5. los recordatorios al negocio y al comprador que no ha pagado;
- *   6. lo que quedó pendiente por categoría y, con eso, las alertas;
- *   7. el outbox, que corre siempre;
- *   8. el registro de la ejecución.
+ *   5. las suscripciones vencidas, con lugar reservado para al menos una;
+ *   6. los recordatorios al negocio y al comprador que no ha pagado;
+ *   7. lo que quedó pendiente por categoría y, con eso, las alertas;
+ *   8. el outbox, que corre siempre;
+ *   9. el registro de la ejecución.
  */
 
 const MINUTE = 60 * 1000;
@@ -67,6 +73,13 @@ const DAY = 24 * HOUR;
 
 /** Pedidos que se concilian, como mucho, en una ejecución. */
 export const MAX_RECONCILE_ITEMS = 16;
+
+/**
+ * Suscripciones que se consultan, como mucho, en una ejecución. Cada una se mira
+ * una vez al día y el cron corre 96 veces: alcanza para más de 400, y para unas
+ * 90 aunque los pedidos ocupen todo lo demás.
+ */
+export const MAX_SUBSCRIPTIONS = 5;
 
 // Reserva por categoría en la primera pasada: así una categoría con mucho
 // vencido no deja sin turno a las demás. Lo que sobra se reparte después.
@@ -137,7 +150,10 @@ interface CategoryReport {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** Lo vencido de cada categoría, con el pedido completo, en una consulta. */
+/**
+ * Lo vencido de cada categoría, con el pedido completo, y las suscripciones que
+ * tocan: un lote, que para el presupuesto es una sola consulta.
+ */
 const loadCandidates = async (env: Env, now: Date) => {
   const columns = mpOrderColumns("o");
 
@@ -171,14 +187,20 @@ const loadCandidates = async (env: Env, now: Date) => {
                LIMIT ?3) r
         JOIN orders o ON o.id = r.order_id)`;
 
-  const { results } = await env.DB.prepare(query)
-    .bind(
+  const [orders, subscriptions] = await env.DB.batch([
+    env.DB.prepare(query).bind(
       iso(now.getTime() + DUE_TOLERANCE_MS),
       now.toISOString(),
       MAX_RECONCILE_ITEMS,
-    )
-    .all<CandidateRow>();
-  return results;
+    ),
+    // Sin margen, igual que el cierre de un pedido: una suscripción sin
+    // autorizar nunca se cierra antes de sus 48 horas.
+    dueSubscriptionsStatement(env, now.toISOString(), MAX_SUBSCRIPTIONS),
+  ]);
+  return {
+    orders: orders.results as unknown as CandidateRow[],
+    subscriptions: subscriptions.results as unknown as SubscriptionRow[],
+  };
 };
 
 /** Un pedido por unidad, en su categoría más urgente, en orden de vencimiento. */
@@ -273,6 +295,9 @@ const loadBacklog = async (env: Env, now: Date) => {
   const { results } = await env.DB.prepare(
     `SELECT mp_check_kind AS source, COUNT(*) AS due, MIN(mp_next_check_at) AS oldest
        FROM orders WHERE mp_next_check_at <= ?1 GROUP BY mp_check_kind
+     UNION ALL
+     SELECT 'suscripcion', COUNT(*), MIN(next_check_at)
+       FROM subscriptions WHERE next_check_at <= ?1
      UNION ALL
      SELECT 'auditoria', COUNT(*), MIN(mp_audit_next_at)
        FROM orders WHERE mp_audit_next_at <= ?1
@@ -382,9 +407,20 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
   let items = 0;
   let mpErrors = 0;
   let cancelled = 0;
+  let subscriptions: SubscriptionRow[] = [];
 
   await step("conciliar", async () => {
-    const units = toUnits(await loadCandidates(env, now));
+    const candidates = await loadCandidates(env, now);
+    // Sin credenciales solo se puede cerrar la que nunca llegó a Mercado Pago.
+    subscriptions = candidates.subscriptions.filter(
+      (sub) => raw.MP_ACCESS_TOKEN || !sub.mp_preapproval_id,
+    );
+    // Muchos pedidos vencidos no pueden dejar sin turno a las suscripciones.
+    const reserve = () =>
+      subscriptions.length > 0
+        ? sumCosts(tailReserve(), budget.estimates.suscripcion)
+        : tailReserve();
+    const units = toUnits(candidates.orders);
     for (const unit of units) report[unit.category].vencidos++;
 
     const { selected, left } = allocate(units, now);
@@ -402,7 +438,7 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
       const cost = sumCosts(
         ...unitOperations(unit, now).map((op) => budget.estimates[op]),
       );
-      const reason = budget.fits(cost, tailReserve());
+      const reason = budget.fits(cost, reserve());
       if (reason) {
         defer(unit, reason);
         continue;
@@ -485,7 +521,47 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     steps.conciliar = { categorias: report, cancelados: cancelled };
   });
 
-  // 5. Recordatorios. Al negocio: un pago en curso hace más de 48 horas y un
+  // 5. Suscripciones: su estado y los pedidos de los cobros que se aprobaron.
+  if (subscriptions.length > 0) {
+    await step("suscripciones", async () => {
+      const deferred: Partial<Record<Deferral, number>> = {};
+      let processed = 0;
+      for (const sub of subscriptions) {
+        const reason = budget.fits(budget.estimates.suscripcion, tailReserve());
+        if (reason) {
+          deferred[reason] = (deferred[reason] ?? 0) + 1;
+          continue;
+        }
+        try {
+          const { error } = await budget.run("suscripcion", () =>
+            reconcileSubscription(env, sub, now),
+          );
+          if (error) mpErrors++;
+          processed++;
+          items++;
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          errors.push({
+            paso: `suscripcion:${sub.id}`,
+            error: message.slice(0, 200),
+          });
+          console.error("cron_pagos_fallo", {
+            paso: "suscripciones",
+            subscriptionId: sub.id,
+            error: message,
+          });
+        }
+      }
+      steps.suscripciones = {
+        vencidas: subscriptions.length,
+        procesadas: processed,
+        diferidas: deferred,
+      };
+    });
+  }
+
+  // 6. Recordatorios. Al negocio: un pago en curso hace más de 48 horas y un
   // reembolso abierto hace más de 3 días. Al comprador: su pedido sin pagar.
   // Cada uno sale una sola vez (`dedupe_key`).
   if (
@@ -519,7 +595,7 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     );
   }
 
-  // 6. Lo que quedó pendiente, y con eso las alertas. Van antes de los correos
+  // 7. Lo que quedó pendiente, y con eso las alertas. Van antes de los correos
   // para que el de una alerta crítica salga en esta misma ejecución. Lo que no
   // se pudo medir se queda sin evaluar: no abre ni cierra nada.
   const backlogBefore = meter.used();
@@ -546,7 +622,7 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     });
   }
 
-  // 7. Outbox: lo que quepa bajo el umbral preventivo, nunca menos de los
+  // 8. Outbox: lo que quepa bajo el umbral preventivo, nunca menos de los
   // correos reservados ni más de lo que admite el límite duro.
   await step("correos", async () => {
     const used = meter.used();
@@ -595,7 +671,7 @@ export const runPaymentsCron = async (raw: Env, now: Date = new Date()) => {
     };
   });
 
-  // 8. El registro. Su propio lote va sumado a mano, porque se escribe en él.
+  // 9. El registro. Su propio lote va sumado a mano, porque se escribe en él.
   const finishedAt = new Date();
   const total = meter.used();
   const d1Queries = total.d1 + 1;

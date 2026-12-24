@@ -16,6 +16,9 @@ export const catalogProductSchema = z.object({
   size: z.string(),
   price: z.string().regex(COP_PRICE, 'se esperaba un precio como "45.000"'),
   shippingPrice: z.number().int().nonnegative(),
+  // Si se puede pedir por suscripción (FMC-0049). Un valor mal escrito cuenta
+  // como «no»: no puede dejar sin verificar los precios de toda la tienda.
+  suscripcion: z.boolean().optional().catch(false),
 });
 
 export const catalogSchema = z.object({

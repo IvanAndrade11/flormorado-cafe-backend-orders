@@ -1,4 +1,8 @@
-import type { RefundCase } from "@/utils/constants";
+import {
+  SUBSCRIPTION_PENDING_MS,
+  type RefundCase,
+  type SubscriptionStatus,
+} from "@/utils/constants";
 
 /**
  * Calendario de conciliación de Mercado Pago (`FMC-0049`). Todo lo de aquí es
@@ -225,4 +229,65 @@ export const nextAudit = (
     step: step + 1,
     at: now + jitter(AUDIT_INTERVALS_MS[step], random),
   };
+};
+
+// --- Suscripciones -------------------------------------------------------------
+
+// Todo cambio llega también por un aviso de Mercado Pago; esto cubre el que se
+// pierde. Un cobro se busca una hora después de su fecha y, si no aparece, cada
+// 6 horas; el resto del mes basta con mirar una vez al día.
+const SUBSCRIPTION_DAILY_MS = DAY;
+const CHARGE_DELAY_MS = HOUR;
+const CHARGE_RECHECK_MS = 6 * HOUR;
+const PENDING_FIRST_MS = 30 * MINUTE;
+const PENDING_RECHECK_MS = 6 * HOUR;
+
+export interface SubscriptionPlanInput {
+  status: SubscriptionStatus;
+  createdAt: string;
+  cancelledAt: string | null;
+  nextPaymentDate: string | null;
+  /** Mercado Pago ya creó la autorización de cobro. */
+  hasPreapproval: boolean;
+  now: number;
+  random?: Random;
+}
+
+/**
+ * La próxima consulta de una suscripción, o `null` si ya no hace falta. Una
+ * cancelada se mira al día y a la semana: un cobro que ya iba en camino puede
+ * aprobarse después, y ese dinero necesita un pedido.
+ */
+export const planSubscriptionCheck = (
+  input: SubscriptionPlanInput,
+): number | null => {
+  const { now } = input;
+  const random = input.random ?? Math.random;
+
+  if (input.status === "cancelada") {
+    if (!input.hasPreapproval || !input.cancelledAt) return null;
+    const since = Date.parse(input.cancelledAt);
+    return (
+      [DAY, 7 * DAY].map((ms) => since + ms).find((at) => at > now) ?? null
+    );
+  }
+
+  if (input.status === "pendiente") {
+    const created = Date.parse(input.createdAt);
+    const closing = created + SUBSCRIPTION_PENDING_MS;
+    // Ya se puede cerrar: queda vencida hasta que el cron la cierre.
+    if (now >= closing) return now;
+    if (!input.hasPreapproval) return closing;
+    const wait = now - created < HOUR ? PENDING_FIRST_MS : PENDING_RECHECK_MS;
+    return Math.min(now + jitter(wait, random), closing);
+  }
+
+  const daily = now + jitter(SUBSCRIPTION_DAILY_MS, random);
+  if (input.status === "pausada" || !input.nextPaymentDate) return daily;
+
+  const charge = Date.parse(input.nextPaymentDate) + CHARGE_DELAY_MS;
+  if (Number.isNaN(charge)) return daily;
+  return charge > now
+    ? Math.min(charge, daily)
+    : now + jitter(CHARGE_RECHECK_MS, random);
 };

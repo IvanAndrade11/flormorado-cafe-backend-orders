@@ -33,6 +33,7 @@ import {
   hasOpenChangeAlert,
   openOrphanPaymentAlert,
 } from "@/services/paymentAlerts";
+import { handleSubscriptionPayment } from "@/services/subscriptionSync";
 import type { Env } from "@/types/env";
 import {
   CRITICAL_ANOMALIES,
@@ -97,6 +98,8 @@ export interface MpOrderRow {
   mp_check_kind: string | null;
   mp_audit_next_at: string | null;
   mp_audit_step: number;
+  /** En un pedido de suscripción, `mp_order_id` es el número de su pago. */
+  subscription_id: string | null;
 }
 
 const MP_ORDER_FIELDS: (keyof MpOrderRow)[] = [
@@ -127,6 +130,7 @@ const MP_ORDER_FIELDS: (keyof MpOrderRow)[] = [
   "mp_check_kind",
   "mp_audit_next_at",
   "mp_audit_step",
+  "subscription_id",
 ];
 
 /** Las columnas de `MpOrderRow`; con alias, nombradas igual para un `JOIN` o un `UNION`. */
@@ -169,6 +173,7 @@ export const freshMpOrder = (
   mp_check_kind: "cierre",
   mp_audit_next_at: null,
   mp_audit_step: 0,
+  subscription_id: null,
 });
 
 export const findMpOrder = (env: Env, id: string) =>
@@ -190,6 +195,15 @@ export const findMpOrderByKey = (env: Env, id: string, key: string) =>
       WHERE id = ?1 AND idempotency_key = ?2 AND payment_method = 'mercado_pago'`,
   )
     .bind(id, key)
+    .first<MpOrderRow>();
+
+/** El pedido de suscripción que creó un pago. */
+const findDelivery = (env: Env, paymentId: string) =>
+  env.DB.prepare(
+    `SELECT ${mpOrderColumns()} FROM orders
+      WHERE mp_order_id = ?1 AND subscription_id IS NOT NULL`,
+  )
+    .bind(paymentId)
     .first<MpOrderRow>();
 
 /** Lo que se sabe del pago sin preguntarle a Mercado Pago. */
@@ -1425,6 +1439,45 @@ const reconcile = async (
 };
 
 /**
+ * Un pedido de suscripción no tiene orden de Mercado Pago que consultar, solo el
+ * pago del mes. Se le pregunta por él y se arma la orden que tendría —cerrada y
+ * por el total—, para que los reembolsos, la vigilancia y las incidencias pasen
+ * por las mismas reglas que los de una compra suelta.
+ */
+const syncDelivery = async (
+  env: Env,
+  token: string,
+  order: MpOrderRow & { mp_order_id: string },
+  actor: OrderActor,
+  now: Date,
+  known?: MpPayment,
+): Promise<SyncOutcome> => {
+  let payment = known;
+  if (!payment || String(payment.id) !== order.mp_order_id) {
+    meterOf(env)?.http("mercado_pago");
+    const result = await getPayment(token, order.mp_order_id);
+    if (!result.ok) {
+      console.error("pago_mp_no_consultado", {
+        orderId: order.id,
+        error: result.error,
+      });
+      await recordFailure(env, order, now);
+      return outcome(order, { error: true });
+    }
+    payment = result.data;
+  }
+
+  const mp: MpOrder = {
+    id: order.mp_order_id,
+    status: "processed",
+    external_reference: order.id,
+    total_amount: String(order.total),
+    currency: COP,
+  };
+  return applyMpOrder(env, order, mp, [payment], actor, now);
+};
+
+/**
  * Le pregunta a Mercado Pago por la orden del pedido y por sus pagos, a la vez,
  * y aplica lo que respondan. Es lo que hacen el regreso del comprador y el
  * cron. Un pedido sin orden guardada nunca mostró un enlace de pago, así que
@@ -1441,6 +1494,16 @@ export const syncOrderPayment = async (
 
   if (!order.mp_order_id) {
     return outcome(order, { state: "sin_pago", reached: true, trusted: true });
+  }
+  if (order.subscription_id) {
+    return syncDelivery(
+      env,
+      env.MP_ACCESS_TOKEN,
+      { ...order, mp_order_id: order.mp_order_id },
+      actor,
+      now,
+      known,
+    );
   }
 
   const meter = meterOf(env);
@@ -1586,11 +1649,17 @@ export const handlePaymentNotice = async (env: Env, paymentId: string) => {
     return;
   }
 
+  // El pago de una suscripción no trae el número del pedido: se busca por el
+  // número del pago, que es su `mp_order_id`. Sin pedido todavía, el cobro lo
+  // crea la suscripción.
   const reference = result.data.external_reference;
-  if (!reference) return;
-
-  const order = await findMpOrder(env, reference);
-  if (!order) return;
+  const order =
+    (reference ? await findMpOrder(env, reference) : null) ??
+    (await findDelivery(env, paymentId));
+  if (!order) {
+    if (reference) await handleSubscriptionPayment(env, reference);
+    return;
+  }
   if (!order.mp_order_id) {
     // Llegó dinero para un pedido que nunca mostró su enlace: no debería pasar,
     // y nada más lo va a mirar.

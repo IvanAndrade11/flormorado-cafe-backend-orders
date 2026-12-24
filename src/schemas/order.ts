@@ -10,7 +10,8 @@ import {
 // Si el backend fuera más estricto rechazaría pedidos que el checkout dio por
 // válidos, y el cliente vería un error sin poder corregirlo.
 
-const contact = z.object({
+// Los comparte la suscripción (`schemas/subscription.ts`).
+export const contactFields = {
   name: z.string().trim().min(3).max(20),
   surname: z.string().trim().min(3).max(20),
   // Mismo patrón que el frontend, no el validador de email de Zod: uno más
@@ -25,6 +26,10 @@ const contact = z.object({
   phone: z
     .string()
     .regex(/^3[0-9]{9}$/, "celular colombiano de 10 dígitos, ej: 3001234567"),
+};
+
+const contact = z.object({
+  ...contactFields,
   whatsappOptIn: z.boolean().default(false),
   // Qué versión del texto de la casilla de novedades vio el cliente: es la
   // prueba de lo que aceptó. Opcional porque el backend se despliega solo al
@@ -42,7 +47,7 @@ const contact = z.object({
   termsVersion: z.string().trim().min(1).max(40).optional(),
 });
 
-const delivery = z.object({
+export const deliverySchema = z.object({
   city: z.enum(DELIVERY_CITIES),
   neighborhood: z.string().trim().min(3).max(30),
   address: z.string().trim().min(8).max(60),
@@ -52,7 +57,7 @@ const delivery = z.object({
 // Un pasaporte puede llevar letras y los demás documentos no (FMC-0055). Va en
 // mayúscula porque el documento es la llave de la ficha: «ab123» y «AB123» no
 // pueden abrir dos fichas.
-const identity = {
+export const identityFields = {
   documentType: z.enum(DOCUMENT_TYPES),
   documentNumber: z
     .string()
@@ -67,7 +72,7 @@ const identity = {
 const payment = z
   .object({
     method: z.enum(PAYMENT_METHODS),
-    ...identity,
+    ...identityFields,
   })
   .refine(
     (value) =>
@@ -89,7 +94,7 @@ export const orderRequestSchema = z.object({
   // reenvía en cada reintento, para que un fallo de red no cree dos pedidos.
   idempotencyKey: z.string().uuid(),
   contact,
-  delivery,
+  delivery: deliverySchema,
   payment,
   items: z.array(item).min(1).max(50),
   declaredTotal: z.number().int().nonnegative(),

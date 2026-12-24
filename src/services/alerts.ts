@@ -91,14 +91,19 @@ export const sendFailureAlerts = async (
     )
       .bind(staleBefore, MAX_PER_ALERT)
       .all<ContactRow>(),
-    // Los avisos de Mercado Pago al negocio que el outbox dio por fallidos. La
-    // confirmación al cliente no va aquí: ya cuenta en `orders.email_status`. El
-    // recordatorio de pago tampoco: perderlo no le deja nada por hacer al negocio.
+    // Los avisos de Mercado Pago al negocio y las constancias de una suscripción
+    // que el outbox dio por fallidos. La confirmación de un pedido no va aquí: ya
+    // cuenta en `orders.email_status`. El recordatorio de pago tampoco: perderlo
+    // no le deja nada por hacer al negocio. La constancia se nombra por su
+    // suscripción, porque el número del evento no le dice nada a nadie.
     env.DB.prepare(
-      `SELECT id, created_at, kind, ref, last_error
+      `SELECT id, created_at, kind, last_error,
+              COALESCE((SELECT e.subscription_id FROM subscription_events e
+                         WHERE outbox.kind = 'evento_suscripcion' AND e.id = outbox.ref),
+                       ref) AS ref
          FROM outbox
         WHERE failure_alerted = 0 AND status = 'fallido'
-          AND kind NOT IN ('confirmacion_pago', 'recordatorio_pago')
+          AND kind NOT IN ('confirmacion_pago', 'recordatorio_pago', 'entrega_suscripcion')
         ORDER BY created_at ASC
         LIMIT ?1`,
     )

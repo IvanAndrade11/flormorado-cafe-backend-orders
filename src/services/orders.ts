@@ -14,6 +14,7 @@ import {
   computeTotals,
   EMAIL_AWAITING_PAYMENT,
   isPaidMpPayment,
+  MP_PAYMENT_REFUNDED,
   nextStatuses,
   parseCopPrice,
   type OrderActor,
@@ -308,6 +309,8 @@ export interface OrderListItem {
   refunds_pending: number;
   // Alertas abiertas del pedido o de sus pagos.
   alerts_open: number;
+  // La suscripción que lo creó, para marcarlo en la lista.
+  subscription_id: string | null;
 }
 
 export interface ListOrdersArgs {
@@ -364,7 +367,7 @@ export const listOrders = async (
   const [rows, countRow] = await Promise.all([
     env.DB.prepare(
       `SELECT id, created_at, customer_name, customer_surname, city, total, payment_method, status,
-              email_status,
+              email_status, subscription_id,
               (SELECT COUNT(*) FROM mp_payments p
                 WHERE p.order_id = orders.id
                   AND p.refund_case IN ${REFUND_UNSETTLED}) AS refunds_pending,
@@ -431,6 +434,9 @@ export interface OrderRow {
   // La versión del dinero: el panel la devuelve al registrar un movimiento de
   // reembolso, para que no se decida sobre cifras que ya cambiaron.
   mp_state_stamp: string | null;
+  // La suscripción que creó el pedido y qué entrega es (`migrations/0015`).
+  subscription_id: string | null;
+  subscription_delivery: number | null;
 }
 
 export interface OrderItemRow {
@@ -525,7 +531,7 @@ interface CurrentOrder {
  * lote que el cambio de estado.
  *
  * Cancelar un pedido de Mercado Pago también toca su dinero, y eso va en el
- * mismo lote: cada pago aprobado queda con reembolso adeudado, recalculado
+ * mismo lote: cada pago cobrado queda con reembolso adeudado, recalculado
  * desde sus movimientos, y la versión del dinero cambia. El lote exige la
  * versión que se leyó, así que si una consulta a Mercado Pago aplicó algo en
  * medio, no cancela y la ruta responde 409 para que el panel recargue.
@@ -587,7 +593,9 @@ export const updateOrderStatus = async (
   }
 
   // Cancelar un pedido que Mercado Pago ya cobró deja sus pagos con reembolso
-  // adeudado: el dinero no puede quedarse sin rastro.
+  // adeudado: el dinero no puede quedarse sin rastro. Si el negocio lo devolvió
+  // antes de cancelar, la deuda nace saldada en vez de figurar como dinero
+  // devuelto de más.
   const money = await loadMoneyState(env, id);
   const refunds = planRefunds({
     payments: money.payments.map((payment) => ({
@@ -595,6 +603,7 @@ export const updateOrderStatus = async (
       amount: payment.amount,
       refunded: payment.refunded_amount,
       paid: isPaidMpPayment(payment.status, payment.status_detail),
+      returned: MP_PAYMENT_REFUNDED.includes(payment.status),
     })),
     stored: money.payments,
     movements: money.movements,

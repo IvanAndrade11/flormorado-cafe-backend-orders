@@ -105,7 +105,7 @@ export interface MpOrderRequest {
  */
 const request = async <T>(
   token: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PUT",
   path: string,
   options: { body?: unknown; idempotencyKey?: string } = {},
 ): Promise<MpResult<T>> => {
@@ -208,6 +208,136 @@ export const searchPayments = async (
   return {
     ok: true,
     data: results.filter((payment) => payment.external_reference === reference),
+  };
+};
+
+// --- Suscripciones -------------------------------------------------------------
+
+/**
+ * La autorización de cobro mensual de una suscripción (`preapproval`). `status`
+ * es `pending`, `authorized`, `paused` o `cancelled`.
+ */
+export interface MpPreapproval {
+  id: string;
+  status: string;
+  external_reference?: string | null;
+  init_point?: string | null;
+  next_payment_date?: string | null;
+  last_modified?: string | null;
+}
+
+export interface MpPreapprovalRequest {
+  reason: string;
+  external_reference: string;
+  payer_email: string;
+  back_url: string;
+  // Sin tarjeta todavía: el cliente la escribe en la página de Mercado Pago.
+  status: "pending";
+  auto_recurring: {
+    frequency: 1;
+    frequency_type: "months";
+    transaction_amount: number;
+    currency_id: "COP";
+  };
+}
+
+/**
+ * Un cobro mensual (`authorized_payment`). Su `status` dice cómo va el cobro y el
+ * de `payment`, si el dinero entró: un cobro que se reintenta trae cada vez el
+ * último pago.
+ */
+export interface MpCharge {
+  id: number | string;
+  preapproval_id: string;
+  status: string;
+  transaction_amount?: string | number;
+  currency_id?: string | null;
+  debit_date?: string | null;
+  last_modified?: string | null;
+  retry_attempt?: number | null;
+  payment?: {
+    id?: number | string | null;
+    status?: string | null;
+    status_detail?: string | null;
+  } | null;
+}
+
+export const createPreapproval = (
+  token: string,
+  body: MpPreapprovalRequest,
+  idempotencyKey: string,
+) =>
+  request<MpPreapproval>(token, "POST", "/preapproval", {
+    body,
+    idempotencyKey,
+  });
+
+export const getPreapproval = (token: string, id: string) =>
+  request<MpPreapproval>(
+    token,
+    "GET",
+    `/preapproval/${encodeURIComponent(id)}`,
+  );
+
+/** Pausa, reanuda o cancela el cobro mensual. Cancelar no se puede deshacer. */
+export const setPreapprovalStatus = (
+  token: string,
+  id: string,
+  status: "authorized" | "paused" | "cancelled",
+) =>
+  request<MpPreapproval>(
+    token,
+    "PUT",
+    `/preapproval/${encodeURIComponent(id)}`,
+    { body: { status } },
+  );
+
+export const getCharge = (token: string, id: string) =>
+  request<MpCharge>(
+    token,
+    "GET",
+    `/authorized_payments/${encodeURIComponent(id)}`,
+  );
+
+// El máximo que admite Mercado Pago en esta búsqueda.
+const CHARGES_PAGE = 15;
+
+/**
+ * Una parte de los cobros de una suscripción, desde `offset`. `received` cuenta lo
+ * que vino en la respuesta y `total`, cuántos cobros hay.
+ */
+export const searchCharges = async (
+  token: string,
+  preapprovalId: string,
+  offset: number,
+): Promise<
+  MpResult<{ charges: MpCharge[]; received: number; total: number }>
+> => {
+  const query = new URLSearchParams({
+    preapproval_id: preapprovalId,
+    offset: String(offset),
+    limit: String(CHARGES_PAGE),
+  });
+  const result = await request<{
+    results?: MpCharge[];
+    paging?: { total?: number };
+  }>(token, "GET", `/authorized_payments/search?${query}`);
+  if (!result.ok) return result;
+
+  const { results, paging } = result.data;
+  if (!Array.isArray(results)) {
+    return { ok: false, error: "búsqueda de cobros incompleta" };
+  }
+  return {
+    ok: true,
+    data: {
+      // Un cobro de otra suscripción nunca crea un pedido en esta.
+      charges: results.filter(
+        (charge) => charge.preapproval_id === preapprovalId,
+      ),
+      received: results.length,
+      total: paging?.total ?? offset + results.length,
+    },
   };
 };
 
