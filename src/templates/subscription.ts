@@ -111,6 +111,14 @@ const addressBlock = ({
     ${additionalInfo ? `<br><span style="color:${MUTED}">${escape(additionalInfo)}</span>` : ""}
   </p>`;
 
+// Con el plazo de entrega y el envío, lo que el art. 50 (lit. d) de la Ley 1480 pide
+// en el acuse de recibo: el precio con impuestos y cómo se pagó. Lo de los impuestos
+// es lo que dicen los términos publicados.
+const paymentRows = () => [
+  row("Forma de pago", "Tarjeta de crédito, con Mercado Pago"),
+  row("Impuestos", "Incluidos los que apliquen"),
+];
+
 // --- El pedido de cada mes -----------------------------------------------------
 
 export interface SubscriptionDelivery extends Coffee, Address {
@@ -122,17 +130,38 @@ export interface SubscriptionDelivery extends Coffee, Address {
   total: number;
   /** La primera entrega lleva el regalo de bienvenida. */
   first: boolean;
+  /** Con el primer cobro, este correo también cuenta que quedó activa. */
+  welcome: {
+    /** Cuándo se activó: es su constancia, así que lleva fecha y hora. */
+    at: string;
+    discountPercent: number;
+    nextPaymentDate: string | null;
+  } | null;
   pageUrl: string;
 }
 
-export const subscriptionDeliverySubject = (orderId: string) =>
-  `Tu café de este mes: pedido ${orderId} — Flormorado Café`;
+export const subscriptionDeliverySubject = (
+  orderId: string,
+  welcome: boolean,
+) =>
+  welcome
+    ? `Tu suscripción está activa: pedido ${orderId} — Flormorado Café`
+    : `Tu café de este mes: pedido ${orderId} — Flormorado Café`;
 
 /** Sale con cada cobro mensual aprobado: es la confirmación de ese pedido. */
-export const subscriptionDeliveryHtml = (delivery: SubscriptionDelivery) =>
-  layout({
-    title: `${escape(delivery.customer)}, ya estamos preparando tu café de este mes`,
-    intro: `Recibimos el pago mensual de tu suscripción. Tu pedido es el <strong style="color:${INK}">${delivery.orderId}</strong>.`,
+export const subscriptionDeliveryHtml = (delivery: SubscriptionDelivery) => {
+  const { welcome } = delivery;
+  const name = escape(delivery.customer);
+  const strong = (value: string) =>
+    `<strong style="color:${INK}">${value}</strong>`;
+
+  return layout({
+    title: welcome
+      ? `¡Tu suscripción está activa, ${name}!`
+      : `${name}, ya estamos preparando tu café de este mes`,
+    intro: welcome
+      ? `Recibimos tu primer pago y ya estamos preparando tu café. Tu pedido es el ${strong(delivery.orderId)} y tu suscripción es la ${strong(delivery.subscriptionId)}.`
+      : `Recibimos el pago mensual de tu suscripción. Tu pedido es el ${strong(delivery.orderId)}.`,
     sections: [
       section(
         `${heading("Tu pedido")}${paragraph(coffeeLine(delivery))}${
@@ -142,21 +171,43 @@ export const subscriptionDeliveryHtml = (delivery: SubscriptionDelivery) =>
               )
             : ""
         }${table([
-          row("Subtotal", formatCop(delivery.subtotal)),
+          row(
+            welcome
+              ? `Subtotal, con ${welcome.discountPercent} % de descuento`
+              : "Subtotal",
+            formatCop(delivery.subtotal),
+          ),
           row("Envío", shippingLabel(delivery.shipping)),
           row("Total cobrado", formatCop(delivery.total), true),
+          ...paymentRows(),
         ])}`,
       ),
       section(
         `${heading("Dónde lo entregamos")}${addressBlock(delivery)}
         <p style="margin:10px 0 0;color:${MUTED};font-size:14px;line-height:1.5">
-          Llega en <strong style="color:${INK}">${DELIVERY_WINDOW}</strong>.
+          Llega en ${strong(DELIVERY_WINDOW)}.
         </p>`,
       ),
+      ...(welcome
+        ? [
+            section(
+              `${heading("Cómo sigue tu suscripción")}${paragraph(
+                `Mercado Pago te cobra ${strong(formatCop(delivery.total))} cada mes${
+                  welcome.nextPaymentDate
+                    ? `. El próximo cobro es el ${strong(dateIn(welcome.nextPaymentDate, false))}`
+                    : ""
+                }, y con cada pago preparamos y te enviamos tu café. El valor no cambia mientras la suscripción siga activa, y no hay un tiempo mínimo: la puedes pausar o cancelar cuando quieras desde tu cuenta.`,
+              )}`,
+            ),
+          ]
+        : []),
       section(button(delivery.pageUrl, "Ver mi suscripción")),
     ],
-    footer: `Desde tu cuenta puedes cambiar la molienda o la dirección de las próximas entregas, pausar o cancelar cuando quieras. Si algo no cuadra con este pedido, respóndenos mencionando el número <strong>${delivery.orderId}</strong>.`,
+    footer: welcome
+      ? `Constancia del ${dateIn(welcome.at, true)}, hora de Colombia. Si algo no cuadra, respóndenos a este correo mencionando el número <strong>${delivery.subscriptionId}</strong>.`
+      : `Desde tu cuenta puedes cambiar la molienda o la dirección de las próximas entregas, pausar o cancelar cuando quieras. Si algo no cuadra con este pedido, respóndenos mencionando el número <strong>${delivery.orderId}</strong>.`,
   });
+};
 
 // --- Constancia de un cambio ---------------------------------------------------
 
@@ -193,17 +244,13 @@ const SUBJECTS: Record<SubscriptionEventKind, string> = {
   pausada: "Tu suscripción quedó en pausa",
   reanudada: "Tu suscripción está activa otra vez",
   cancelada: "Tu suscripción quedó cancelada",
-  actualizada: "Cambiaste tu suscripción",
+  // Solo si lo cambió el negocio: lo que cambia el cliente no lleva correo.
+  actualizada: "Cambiamos tu suscripción",
 };
 
 export const subscriptionEventSubject = (
-  notice: Pick<SubscriptionEventNotice, "kind" | "subscriptionId" | "byStore">,
-) =>
-  `${
-    notice.kind === "actualizada" && notice.byStore
-      ? "Cambiamos tu suscripción"
-      : SUBJECTS[notice.kind]
-  } — ${notice.subscriptionId}`;
+  notice: Pick<SubscriptionEventNotice, "kind" | "subscriptionId">,
+) => `${SUBJECTS[notice.kind]} — ${notice.subscriptionId}`;
 
 const summary = (notice: SubscriptionEventNotice) =>
   section(
@@ -215,6 +262,7 @@ const summary = (notice: SubscriptionEventNotice) =>
         ),
         row("Envío", shippingLabel(notice.shipping)),
         row("Cobro mensual", formatCop(notice.amount), true),
+        ...paymentRows(),
         ...(notice.nextPaymentDate
           ? [row("Próximo cobro", dateIn(notice.nextPaymentDate, false))]
           : []),
@@ -225,36 +273,36 @@ const summary = (notice: SubscriptionEventNotice) =>
 const deliverySection = (notice: SubscriptionEventNotice) =>
   section(`${heading("Dónde lo entregamos")}${addressBlock(notice)}`);
 
-const changeList = ({ changes, ...notice }: SubscriptionEventNotice) =>
-  section(
-    `${heading("Qué cambió")}${table([
-      ...(changes.cafe
-        ? [
-            row(
-              "Café",
-              `${escape(changes.cafe.a)} (antes ${escape(changes.cafe.de)})`,
-            ),
-          ]
-        : []),
-      ...(changes.molienda
-        ? [
-            row(
-              "Molienda",
-              `${escape(changes.molienda.a)} (antes ${escape(changes.molienda.de)})`,
-            ),
-          ]
-        : []),
-      ...(changes.celular ? [row("Celular", escape(notice.phone))] : []),
-      ...(changes.direccion
-        ? [
-            row(
-              "Dirección",
-              `${escape(notice.address)}<br>${escape(notice.neighborhood)}, ${CITY_LABELS[notice.city]}`,
-            ),
-          ]
-        : []),
+/**
+ * Todo lo que recibe, y no solo lo que cambió: dos cambios seguidos llegan en un
+ * solo correo, y el detalle es el del último.
+ */
+const currentState = ({ changes, ...notice }: SubscriptionEventNotice) => {
+  // Si después lo cambió el cliente, el «antes» ya no explica lo que hay.
+  const before = (
+    current: string,
+    change: { de: string; a: string } | undefined,
+  ) => (change?.a === current ? ` (antes ${escape(change.de)})` : "");
+  return section(
+    `${heading("Así quedó")}${table([
+      row(
+        "Café",
+        `${notice.bags} &times; ${escape(notice.name)}${before(notice.name, changes.cafe)}`,
+      ),
+      row(
+        "Molienda",
+        `${escape(notice.grinding)}${before(notice.grinding, changes.molienda)}`,
+      ),
+      row(changes.celular ? "Celular nuevo" : "Celular", escape(notice.phone)),
+      row(
+        changes.direccion ? "Dirección nueva" : "Dirección",
+        `${escape(notice.address)}<br>${escape(notice.neighborhood)}, ${CITY_LABELS[notice.city]}${
+          notice.additionalInfo ? `<br>${escape(notice.additionalInfo)}` : ""
+        }`,
+      ),
     ])}`,
   );
+};
 
 const text = (html: string) => section(paragraph(html));
 
@@ -272,7 +320,7 @@ const eventContent = (
       sections: [
         summary(notice),
         text(
-          `Tu primera entrega lleva <strong>${SUBSCRIPTION_GIFT}</strong>. El valor mensual no cambia mientras la suscripción siga activa, y no hay un tiempo mínimo: la puedes pausar o cancelar cuando quieras desde tu cuenta.`,
+          `Preparamos tu café cuando se apruebe el primer cobro, y desde ahí llega en <strong>${DELIVERY_WINDOW}</strong>. Esa primera entrega lleva <strong>${SUBSCRIPTION_GIFT}</strong>. El valor mensual no cambia mientras la suscripción siga activa, y no hay un tiempo mínimo: la puedes pausar o cancelar cuando quieras desde tu cuenta.`,
         ),
         deliverySection(notice),
       ],
@@ -327,17 +375,16 @@ const eventContent = (
   }
 
   return {
-    title: notice.byStore
-      ? `${name}, cambiamos tu suscripción`
-      : `${name}, cambiaste tu suscripción`,
+    title: `${name}, cambiamos tu suscripción`,
     intro: `El cambio en la suscripción ${id} aplica desde la próxima entrega. El cobro mensual sigue igual: <strong style="color:${INK}">${formatCop(notice.amount)}</strong>.`,
-    sections: [changeList(notice)],
+    sections: [currentState(notice)],
   };
 };
 
 /**
- * La constancia de cada cambio en una suscripción. La Ley 1480 pide que quede
- * prueba de lo que se contrató y de que se canceló.
+ * El correo de un cambio en una suscripción. El de activación es el acuse de recibo
+ * que pide la Ley 1480 (art. 50, lit. d). Los demás no los exige: son respaldo del
+ * cliente y del negocio si hay un reclamo.
  */
 export const subscriptionEventHtml = (notice: SubscriptionEventNotice) => {
   const { title, intro, sections } = eventContent(notice);
@@ -351,3 +398,36 @@ export const subscriptionEventHtml = (notice: SubscriptionEventNotice) => {
     footer: `Constancia del ${dateIn(notice.at, true)}, hora de Colombia. Si no reconoces este cambio, respóndenos a este correo mencionando el número <strong>${notice.subscriptionId}</strong>.`,
   });
 };
+
+// --- La tarjeta rechazada al suscribirse -----------------------------------------
+
+export interface SubscriptionRejectedNotice extends Coffee {
+  subscriptionId: string;
+  at: string;
+  amount: number;
+  /** El formulario de la tienda con el mismo café. */
+  retryUrl: string;
+}
+
+export const subscriptionRejectedSubject = (subscriptionId: string) =>
+  `No pudimos activar tu suscripción — ${subscriptionId}`;
+
+export const subscriptionRejectedHtml = (notice: SubscriptionRejectedNotice) =>
+  layout({
+    title: "No pudimos activar tu suscripción",
+    intro: `Tu tarjeta fue rechazada en el primer cobro de la suscripción <strong style="color:${INK}">${notice.subscriptionId}</strong>. No se te cobró nada.`,
+    sections: [
+      section(
+        `${heading("Lo que ibas a recibir cada mes")}${paragraph(coffeeLine(notice))}${table(
+          [row("Cobro mensual", formatCop(notice.amount), true)],
+        )}`,
+      ),
+      section(
+        `${heading("Cómo intentarlo de nuevo")}${paragraph(
+          "Suscríbete otra vez desde aquí, con otra tarjeta de crédito. En la página de Mercado Pago ese intento ya quedó cerrado, aunque te ofrezca pagar con otro medio.",
+        )}${paragraph("El precio es el que tenga el café ese día.")}`,
+      ),
+      section(button(notice.retryUrl, "Suscribirme de nuevo")),
+    ],
+    footer: `Te escribimos porque el ${dateIn(notice.at, true)}, hora de Colombia, se intentó crear esta suscripción con tu cuenta. Si no fuiste tú, respóndenos a este correo mencionando el número <strong>${notice.subscriptionId}</strong>.`,
+  });

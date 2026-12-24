@@ -34,7 +34,9 @@ import type { Env } from "@/types/env";
 import {
   isPaidMpPayment,
   SUBSCRIPTION_FROM_MP,
+  SUBSCRIPTION_NOTICE_GAP_HOURS,
   SUBSCRIPTION_PENDING_MS,
+  SUBSCRIPTION_WELCOME_WAIT_MS,
   type ChargeIssue,
   type OrderActor,
   type SubscriptionEventKind,
@@ -68,6 +70,9 @@ const ORDER_ID_ATTEMPTS = 5;
 
 // Cuánto vale lo que alguien pidió para explicar un cambio en Mercado Pago.
 const REQUEST_VALID_MS = HOUR;
+
+// Hasta cuándo sirve avisar que rechazaron la tarjeta al suscribirse.
+const REJECTION_NOTICE_MS = HOUR;
 
 // 120 cobros: diez años de una suscripción mensual.
 const MAX_CHARGE_PAGES = 8;
@@ -103,10 +108,113 @@ export const wipeSubscriptionSql = (where: string, at: string) =>
 
 // --- Eventos ---------------------------------------------------------------------
 
+type ChangeKind = Exclude<SubscriptionEventKind, "activada">;
+
 /**
- * Anota un cambio y encola su constancia para el cliente, en el lote del cambio.
- * `visible` es falso cuando la suscripción nunca llegó a estar activa: no hay nada
- * de qué dejar constancia ni que contarle al negocio.
+ * Los correos que uno nuevo deja sin sentido si todavía no han salido: solo
+ * importa en qué quedó la suscripción. Una cancelación los reemplaza todos.
+ */
+const REPLACED_NOTICES: Record<ChangeKind, readonly SubscriptionEventKind[]> = {
+  pausada: ["pausada", "reanudada"],
+  reanudada: ["pausada", "reanudada"],
+  actualizada: ["actualizada"],
+  cancelada: ["activada", "pausada", "reanudada", "actualizada"],
+};
+
+/**
+ * Encola el correo de activación, que espera al primer cobro: el de esa entrega lo
+ * reemplaza (`createDelivery`). Sale solo si el cobro tarda o lo rechazan.
+ */
+const welcomeStatement = (
+  env: Env,
+  args: { eventId: string; subscriptionId: string; stamp: string; at: string },
+) =>
+  env.DB.prepare(
+    `${OUTBOX_INSERT}
+     SELECT 'evento_suscripcion', ?1, 'evento_suscripcion/' || ?1, ?5, ?2
+      WHERE ${stampGuard(3)}
+        AND NOT EXISTS (SELECT 1 FROM orders WHERE subscription_id = ?3)`,
+  ).bind(
+    args.eventId,
+    args.at,
+    args.subscriptionId,
+    args.stamp,
+    iso(Date.parse(args.at) + SUBSCRIPTION_WELCOME_WAIT_MS),
+  );
+
+/**
+ * Encola el correo de un cambio. El primero sale de inmediato; los que sigan
+ * dentro de `SUBSCRIPTION_NOTICE_GAP_HOURS` se juntan en uno, con el último
+ * cambio, que sale al cumplirse el plazo. La cancelación pasa una sola vez, así
+ * que no espera.
+ */
+const noticeStatements = (
+  env: Env,
+  args: {
+    eventId: string;
+    subscriptionId: string;
+    stamp: string;
+    kind: ChangeKind;
+    at: string;
+  },
+): D1PreparedStatement[] => {
+  const replaced = JSON.stringify(REPLACED_NOTICES[args.kind]);
+  return [
+    // El de activación, si aún espera el primer cobro, sale ya y antes que este: es
+    // el acuse de recibo, y una pausa puede dejar ese cobro para mucho después.
+    ...(args.kind === "pausada"
+      ? [
+          env.DB.prepare(
+            `UPDATE outbox SET next_attempt_at = created_at
+              WHERE status = 'pendiente' AND attempts = 0
+                AND dedupe_key IN (
+                  SELECT 'evento_suscripcion/' || id FROM subscription_events
+                   WHERE subscription_id = ?1 AND kind = 'activada')
+                AND ${stampGuard(1)}`,
+          ).bind(args.subscriptionId, args.stamp),
+        ]
+      : []),
+    env.DB.prepare(
+      `DELETE FROM outbox
+        WHERE status = 'pendiente'
+          AND dedupe_key IN (
+            SELECT 'evento_suscripcion/' || id FROM subscription_events
+             WHERE subscription_id = ?1 AND kind IN (SELECT value FROM json_each(?3)))
+          AND ${stampGuard(1)}`,
+    ).bind(args.subscriptionId, args.stamp, replaced),
+    env.DB.prepare(
+      `${OUTBOX_INSERT}
+       SELECT 'evento_suscripcion', ?1, 'evento_suscripcion/' || ?1,
+              MAX(?2, COALESCE((
+                SELECT strftime('%Y-%m-%dT%H:%M:%fZ',
+                                MAX(COALESCE(o.sent_at, o.locked_until)), ?6)
+                  FROM subscription_events e
+                  JOIN outbox o ON o.dedupe_key = 'evento_suscripcion/' || e.id
+                 WHERE ?7 = 1 AND e.subscription_id = ?3
+                   AND e.kind IN (SELECT value FROM json_each(?5))
+                   AND o.status IN ('enviando', 'enviado')), ?2)),
+              ?2
+        WHERE ${stampGuard(3)}`,
+    ).bind(
+      args.eventId,
+      args.at,
+      args.subscriptionId,
+      args.stamp,
+      replaced,
+      `+${SUBSCRIPTION_NOTICE_GAP_HOURS} hours`,
+      args.kind === "cancelada" ? 0 : 1,
+    ),
+  ];
+};
+
+/**
+ * Anota un cambio y, si le hace falta al cliente, encola su correo, en el lote del
+ * cambio. `visible` es falso cuando la suscripción nunca llegó a estar activa: no
+ * hay nada de qué dejar constancia ni que contarle al negocio.
+ *
+ * Lo que el cliente cambia de su próxima entrega no lleva correo: acaba de verlo en
+ * pantalla, no toca el cobro, y el correo de esa entrega trae el café, la molienda
+ * y la dirección antes de despacharla.
  */
 const eventStatements = (
   env: Env,
@@ -123,6 +231,15 @@ const eventStatements = (
   const id = crypto.randomUUID();
   const inDigest =
     args.visible && (args.kind === "activada" || args.kind === "cancelada");
+  const { kind } = args;
+  const notices = () => {
+    if (!args.visible) return [];
+    if (kind === "activada") {
+      return [welcomeStatement(env, { ...args, eventId: id })];
+    }
+    if (kind === "actualizada" && args.actor === "cliente") return [];
+    return noticeStatements(env, { ...args, kind, eventId: id });
+  };
   return [
     env.DB.prepare(
       `INSERT INTO subscription_events (id, subscription_id, kind, actor, detail, created_at, digest_sent)
@@ -138,15 +255,7 @@ const eventStatements = (
       args.subscriptionId,
       args.stamp,
     ),
-    ...(args.visible
-      ? [
-          env.DB.prepare(
-            `${OUTBOX_INSERT}
-             SELECT 'evento_suscripcion', ?1, 'evento_suscripcion/' || ?1, ?2, ?2
-              WHERE ${stampGuard(3)}`,
-          ).bind(id, args.at, args.subscriptionId, args.stamp),
-        ]
-      : []),
+    ...notices(),
   ];
 };
 
@@ -596,6 +705,14 @@ const createDelivery = async (
           `${OUTBOX_INSERT}
            VALUES ('entrega_suscripcion', ?1, 'entrega_suscripcion/' || ?1, ?2, ?2)`,
         ).bind(orderId, at),
+        // El de activación, si aún espera: el de esta entrega ya lo cuenta.
+        env.DB.prepare(
+          `DELETE FROM outbox
+            WHERE status = 'pendiente'
+              AND dedupe_key IN (
+                SELECT 'evento_suscripcion/' || id FROM subscription_events
+                 WHERE subscription_id = ?1 AND kind = 'activada')`,
+        ).bind(sub.id),
         ...(issue
           ? chargeAlertStatements(
               env,
@@ -745,6 +862,43 @@ const withKnown = (charges: MpCharge[], known: MpCharge | undefined) => {
   return [...charges.filter((charge) => String(charge.id) !== id), known];
 };
 
+/**
+ * Encola el correo de una suscripción que no empezó porque rechazaron la tarjeta en
+ * el primer cobro. Mercado Pago la cancela ahí mismo, pero le sigue ofreciendo al
+ * cliente «otro medio de pago» que nunca funciona: este correo lo trae de vuelta.
+ *
+ * Va aparte de los demás cambios porque el rechazo se puede conocer después que la
+ * cancelación. Uno por cuenta cada `SUBSCRIPTION_NOTICE_GAP_HOURS`: quien prueba
+ * varias tarjetas seguidas ya sabe qué hacer.
+ */
+const queueRejectionNotice = async (
+  env: Env,
+  subscriptionId: string,
+  now: Date,
+): Promise<boolean> => {
+  const { meta } = await env.DB.prepare(
+    `${OUTBOX_INSERT}
+     SELECT 'evento_suscripcion', e.id, 'evento_suscripcion/' || e.id, ?2, ?2
+       FROM subscription_events e JOIN subscriptions s ON s.id = e.subscription_id
+      WHERE s.id = ?1 AND s.cancelled_by = 'sin_completar'
+        AND e.kind = 'cancelada' AND e.created_at > ?3
+        AND NOT EXISTS (
+          SELECT 1 FROM subscriptions other
+            JOIN subscription_events oe ON oe.subscription_id = other.id
+            JOIN outbox o ON o.dedupe_key = 'evento_suscripcion/' || oe.id
+           WHERE other.account_id = s.account_id AND other.id != s.id
+             AND other.cancelled_by = 'sin_completar' AND o.created_at > ?4)`,
+  )
+    .bind(
+      subscriptionId,
+      now.toISOString(),
+      iso(now.getTime() - REJECTION_NOTICE_MS),
+      iso(now.getTime() - SUBSCRIPTION_NOTICE_GAP_HOURS * HOUR),
+    )
+    .run();
+  return meta.changes === 1;
+};
+
 /** Una consulta que no sirvió: se reintenta cada vez con más espera. */
 const recordFailure = (env: Env, sub: SubscriptionRow, now: Date) =>
   env.DB.prepare(
@@ -837,6 +991,15 @@ export const syncSubscription = async (
 
   const limit = options.maxDeliveries ?? due.length;
   let queued = applied.queued;
+  if (
+    current.status === "cancelada" &&
+    !current.activated_at &&
+    !charges.some(isPaid) &&
+    charges.some((charge) => charge.payment_status === "rejected") &&
+    (await queueRejectionNotice(env, sub.id, now))
+  ) {
+    queued = true;
+  }
   let pending = due.length > limit;
   let failed = false;
   for (const charge of due.slice(0, limit)) {
@@ -1167,7 +1330,7 @@ const updateSubscription = async (
       }),
     ]);
     if (updated.meta.changes === 1) {
-      return { ok: true, subscription: next, queued: true };
+      return { ok: true, subscription: next, queued: by === "negocio" };
     }
   }
   return { code: "suscripcion_cambio" };

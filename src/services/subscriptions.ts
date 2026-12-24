@@ -376,13 +376,21 @@ export type SubscriptionSummary = Pick<
 
 /**
  * Las suscripciones de la cuenta, de la más reciente a la más antigua. Las que
- * nunca se autorizaron no salen: el cliente no llegó a tener esa suscripción.
+ * nunca empezaron no salen: el cliente no llegó a tener esa suscripción. La
+ * excepción es una con la tarjeta rechazada, porque el cliente entra a buscar qué
+ * pasó; en cuanto crea otra deja de salir, para no juntar intentos fallidos.
  */
 export const listAccountSubscriptions = async (env: Env, accountId: number) => {
   const { results } = await env.DB.prepare(
     `SELECT ${PUBLIC_COLUMNS} FROM subscriptions s
       WHERE s.account_id = ?1
-        AND NOT (s.status = 'cancelada' AND s.activated_at IS NULL)
+        AND (s.status != 'cancelada' OR s.activated_at IS NOT NULL
+             OR (EXISTS (SELECT 1 FROM subscription_charges c
+                          WHERE c.subscription_id = s.id
+                            AND c.payment_status = 'rejected')
+                 AND NOT EXISTS (SELECT 1 FROM subscriptions later
+                                  WHERE later.account_id = s.account_id
+                                    AND later.created_at > s.created_at)))
       ORDER BY s.created_at DESC, s.id DESC`,
   )
     .bind(accountId)
@@ -412,28 +420,44 @@ export interface SubscriptionEventView {
   created_at: string;
 }
 
+// El estado sale del pago cuando ya creó su pedido: Mercado Pago anota ahí una
+// devolución o un contracargo, y el cobro de la suscripción sigue en `approved`.
 const chargesStatement = (env: Env, id: string) =>
   env.DB.prepare(
     `SELECT c.id, c.status, c.amount, c.debit_date, c.retry_attempt, c.payment_id,
-            c.payment_status, c.payment_status_detail, c.issue, c.order_id,
-            o.status AS order_status
-       FROM subscription_charges c LEFT JOIN orders o ON o.id = c.order_id
+            COALESCE(p.status, c.payment_status) AS payment_status,
+            CASE WHEN p.id IS NULL THEN c.payment_status_detail
+                 ELSE p.status_detail END AS payment_status_detail,
+            c.issue, c.order_id, o.status AS order_status
+       FROM subscription_charges c
+       LEFT JOIN orders o ON o.id = c.order_id
+       LEFT JOIN mp_payments p ON p.id = c.payment_id
       WHERE c.subscription_id = ?1
       ORDER BY COALESCE(c.debit_date, c.first_seen_at) DESC, c.id DESC`,
   ).bind(id);
 
-/** Lo que el cliente ve de una suscripción suya. */
+/**
+ * Lo que el cliente ve de una suscripción suya. `history` son las veces que cambió
+ * de estado, de la más reciente a la más antigua; lo que cambió de su entrega no va,
+ * porque ya lo ve al día en la misma página.
+ */
 export const getAccountSubscription = async (
   env: Env,
   accountId: number,
   id: string,
 ) => {
-  const [found, charges] = await env.DB.batch([
+  const [found, charges, history] = await env.DB.batch([
     env.DB.prepare(
       `SELECT ${PUBLIC_COLUMNS}, ${DELIVERY_COLUMNS} FROM subscriptions s
         WHERE s.id = ?1 AND s.account_id = ?2`,
     ).bind(id, accountId),
     chargesStatement(env, id),
+    env.DB.prepare(
+      `SELECT id, kind, actor, created_at FROM subscription_events
+        WHERE subscription_id = ?1
+          AND kind IN ('activada', 'pausada', 'reanudada', 'cancelada')
+        ORDER BY created_at DESC, rowid DESC`,
+    ).bind(id),
   ]);
   const subscription = found.results[0] as unknown as
     | (SubscriptionSummary &
@@ -460,6 +484,7 @@ export const getAccountSubscription = async (
       order_id: charge.order_id,
       order_status: charge.order_status,
     })),
+    history: history.results as unknown as SubscriptionEventView[],
   };
 };
 

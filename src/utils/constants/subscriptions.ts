@@ -38,6 +38,19 @@ export type SubscriptionCanceller =
 export type SubscriptionEventKind =
   "activada" | "pausada" | "reanudada" | "cancelada" | "actualizada";
 
+/**
+ * Lo mínimo entre dos correos por el mismo tipo de cambio en una suscripción.
+ * Pausar y reanudar se puede repetir sin fin, y todos los correos salen del mismo
+ * cupo diario de Resend.
+ */
+export const SUBSCRIPTION_NOTICE_GAP_HOURS = 6;
+
+/**
+ * Lo que espera el correo de activación al primer cobro, que casi siempre cae
+ * enseguida: si llega, el de esa entrega dice las dos cosas en uno solo.
+ */
+export const SUBSCRIPTION_WELCOME_WAIT_MS = 30 * 60 * 1000;
+
 /** Los estados de Mercado Pago (`preapproval`) con los nombres de aquí. */
 export const SUBSCRIPTION_FROM_MP: Readonly<
   Record<string, SubscriptionStatus | undefined>
@@ -90,3 +103,30 @@ export const priceSubscription = (args: {
 /** La página de la tienda donde el cliente ve y cambia sus suscripciones. */
 export const subscriptionsPageUrl = (storeBaseUrl: string, id?: string) =>
   `${storeBaseUrl}/cuenta/suscripciones${id ? `?${new URLSearchParams({ suscripcion: id })}` : ""}`;
+
+/**
+ * El formulario de la tienda con el mismo café ya elegido. Los parámetros son los de
+ * `newSubscriptionUrl`, en `src/utils/constants/account/subscriptions.ts` del frontend.
+ */
+export const newSubscriptionPageUrl = (
+  storeBaseUrl: string,
+  choice: {
+    productId: string;
+    size: string | null;
+    grinding: string;
+    bags: number;
+  },
+) => {
+  const size = choice.size ?? "";
+  const params = new URLSearchParams({
+    // El id del catálogo es el del café más su tamaño.
+    cafe:
+      size && choice.productId.endsWith(`-${size}`)
+        ? choice.productId.slice(0, -size.length - 1)
+        : choice.productId,
+    tamano: size,
+    molienda: choice.grinding,
+    bolsas: String(choice.bags),
+  });
+  return `${storeBaseUrl}/cuenta/suscripcion/nueva?${params}`;
+};

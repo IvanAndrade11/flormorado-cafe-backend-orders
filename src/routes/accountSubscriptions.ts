@@ -152,6 +152,7 @@ accountSubscriptions.get("/:id", async (c) => {
     token,
     suscripcion: detail.subscription,
     cobros: detail.charges,
+    historial: detail.history,
     autorizarUrl,
   });
 });
@@ -194,5 +195,6 @@ accountSubscriptions.patch("/:id", async (c) => {
     token,
     suscripcion: detail.subscription,
     cobros: detail.charges,
+    historial: detail.history,
   });
 });
