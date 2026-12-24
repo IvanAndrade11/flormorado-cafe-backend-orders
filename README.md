@@ -58,7 +58,7 @@ El plan completo, con el avance por paso, vive en el [plan de trabajo](https://c
 | 7    | Canal de WhatsApp por la API de Meta (`FMC-0024`) | 🚫 Descartado — Meta no aprobó la verificación del negocio |
 | 8    | Endurecimiento: límite de tasa, Turnstile y alertas (`FMC-0021`) | 🔨 En curso |
 
-Pago con tarjeta, PSE o Bancolombia por Mercado Pago (`FMC-0049`): 🔨 en curso. La primera entrega, las compras sueltas, está en producción desde el 2026-12-22 con su flag apagado; la segunda, la suscripción mensual, tiene listo el backend y falta la tienda.
+Pago con tarjeta, PSE o Bancolombia por Mercado Pago (`FMC-0049`): 🔨 en curso. La primera entrega, las compras sueltas, está en producción desde el 2026-12-22 con su flag apagado; la segunda, la suscripción mensual, tiene listos el backend y la tienda, y faltan las pruebas con Mercado Pago.
 
 Fuera del plan por fases: el endpoint `POST /contact` (`FMC-0019`), que guarda y reenvía los mensajes del formulario de contacto del frontend al correo del negocio. ✅ Completo.
 
