@@ -28,7 +28,7 @@ export const renderSubscriptionDelivery = async (
   const row = await env.DB.prepare(
     `SELECT o.id, o.subscription_id, o.subscription_delivery, o.customer_name,
             o.email, o.city, o.neighborhood, o.address, o.additional_info,
-            o.subtotal, o.shipping, o.total, i.name, i.size, i.grinding, i.quantity
+            o.subtotal, o.shipping, o.total, i.name, i.grinding, i.quantity
        FROM orders o JOIN order_items i ON i.order_id = o.id
       WHERE o.id = ?1 AND o.subscription_id IS NOT NULL
       ORDER BY i.id LIMIT 1`,
@@ -48,7 +48,6 @@ export const renderSubscriptionDelivery = async (
       shipping: number;
       total: number;
       name: string;
-      size: string | null;
       grinding: string;
       quantity: number;
     }>();
@@ -62,7 +61,6 @@ export const renderSubscriptionDelivery = async (
       subscriptionId: row.subscription_id,
       customer: row.customer_name,
       name: row.name,
-      size: row.size,
       grinding: row.grinding,
       bags: row.quantity,
       city: row.city,
@@ -85,7 +83,7 @@ export const renderSubscriptionEvent = async (
 ): Promise<RenderedEmail | null> => {
   const row = await env.DB.prepare(
     `SELECT e.kind, e.actor, e.detail, e.created_at AS event_at, a.email,
-            s.id, s.customer_name, s.phone, s.product_name, s.product_size,
+            s.id, s.customer_name, s.phone, s.product_name,
             s.grinding, s.bags, s.discount_percent, s.subtotal, s.shipping,
             s.amount, s.city, s.neighborhood, s.address, s.additional_info,
             s.next_payment_date, s.cancelled_by
@@ -105,7 +103,6 @@ export const renderSubscriptionEvent = async (
       customer_name: string;
       phone: string;
       product_name: string;
-      product_size: string | null;
       grinding: string;
       bags: number;
       discount_percent: number;
@@ -128,7 +125,6 @@ export const renderSubscriptionEvent = async (
     phone: row.phone,
     at: row.event_at,
     name: row.product_name,
-    size: row.product_size,
     grinding: row.grinding,
     bags: row.bags,
     city: row.city,

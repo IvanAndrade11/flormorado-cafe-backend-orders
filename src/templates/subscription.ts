@@ -80,8 +80,8 @@ const layout = (args: {
 </html>`;
 
 interface Coffee {
+  /** El del catálogo, que ya trae el tamaño. */
   name: string;
-  size: string | null;
   grinding: string;
   bags: number;
 }
@@ -93,8 +93,8 @@ interface Address {
   additionalInfo: string | null;
 }
 
-const coffeeLine = ({ name, size, grinding, bags }: Coffee) =>
-  `${bags} &times; ${escape(name)}${size ? ` &middot; ${escape(size)} g` : ""} &middot; Molienda: ${escape(grinding)}`;
+const coffeeLine = ({ name, grinding, bags }: Coffee) =>
+  `${bags} &times; ${escape(name)} &middot; Molienda: ${escape(grinding)}`;
 
 const shippingLabel = (shipping: number) =>
   shipping === 0 ? "¡Gratis!" : formatCop(shipping);
