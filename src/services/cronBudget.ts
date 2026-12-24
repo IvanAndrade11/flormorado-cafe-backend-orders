@@ -159,6 +159,7 @@ export type Operation =
   | "cancelar"
   | "cerrar_orden"
   | "cerrar_sin_orden"
+  | "suscripcion"
   | "recordatorios"
   | "correo"
   | "alertas"
@@ -171,6 +172,9 @@ export type Operation =
 //     Mercado Pago, la orden y la búsqueda de sus pagos.
 //   · cancelar: leer el pedido con su dinero, y el lote que lo cancela.
 //   · cerrar_orden: cerrar en Mercado Pago la orden que ya no debe cobrar.
+//   · suscripcion: leer sus cobros, guardar los que cambiaron, aplicar su estado
+//     y crear a lo más un pedido (su número, su lote y la próxima revisión); en
+//     Mercado Pago, la autorización, sus cobros, y el pago o el cierre.
 //   · correo: renderizar desde la base y el envío a Resend (el reclamo y el
 //     lote final del outbox se reservan aparte, en `OUTBOX_FIXED_D1`).
 //   · alertas: leer con qué evaluarlas y anotar el resultado. Su correo, si
@@ -181,6 +185,7 @@ export const DEFAULT_COSTS: Record<Operation, Cost> = {
   cancelar: { d1: 3, mercado_pago: 0, resend: 0 },
   cerrar_orden: { d1: 0, mercado_pago: 1, resend: 0 },
   cerrar_sin_orden: { d1: 3, mercado_pago: 0, resend: 0 },
+  suscripcion: { d1: 6, mercado_pago: 3, resend: 0 },
   recordatorios: { d1: 2, mercado_pago: 0, resend: 0 },
   correo: { d1: 2, mercado_pago: 0, resend: 1 },
   alertas: { d1: 3, mercado_pago: 0, resend: 0 },
@@ -221,8 +226,12 @@ export class CronBudget {
    */
   fits(cost: Cost, reserve: Cost = NO_COST): Deferral | null {
     const used = this.meter.used();
-    if (used.mercado_pago + cost.mercado_pago > MAX_MP_REQUESTS)
+    if (
+      used.mercado_pago + cost.mercado_pago + reserve.mercado_pago >
+      MAX_MP_REQUESTS
+    ) {
       return "tope_mp";
+    }
     if (used.d1 + cost.d1 + reserve.d1 > D1_PREVENTIVE) return "presupuesto_d1";
     const http = (value: Cost) => value.mercado_pago + value.resend;
     if (http(used) + http(cost) + http(reserve) > HTTP_PREVENTIVE) {

@@ -280,6 +280,8 @@ export const renderCriticalAlert = async (
 ): Promise<RenderedEmail | null> => {
   const row = await env.DB.prepare(
     `SELECT kind, ref, json_extract(detail, '$.pedido') AS order_id,
+            json_extract(detail, '$.suscripcion') AS subscription_id,
+            json_extract(detail, '$.dato') AS reason,
             json_extract(detail, '$.monto') AS amount,
             json_extract(detail, '$.desde') AS since
        FROM alerts WHERE id = ?1`,
@@ -289,6 +291,8 @@ export const renderCriticalAlert = async (
       kind: string;
       ref: string;
       order_id: string | null;
+      subscription_id: string | null;
+      reason: string | null;
       amount: number | null;
       since: string | null;
     }>();
@@ -298,8 +302,10 @@ export const renderCriticalAlert = async (
     kind: row.kind,
     ref: row.ref,
     orderId: row.order_id,
+    subscriptionId: row.subscription_id,
     amount: row.amount,
     since: row.since,
+    reason: row.reason,
   };
 
   return {

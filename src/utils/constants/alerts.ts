@@ -11,6 +11,10 @@ export const ALERT_KINDS = {
   pedido_sin_conciliar: { severity: "aviso", class: "condicion" },
   reembolso_excedido: { severity: "aviso", class: "condicion" },
   reembolso_sin_confirmar: { severity: "aviso", class: "condicion" },
+  // Una suscripción (`FMC-0049`, entrega 2).
+  cobro_suscripcion: { severity: "critica", class: "evento" },
+  cobro_sin_pedido: { severity: "critica", class: "condicion" },
+  suscripcion_sin_conciliar: { severity: "aviso", class: "condicion" },
   // El cron de pagos.
   cron_detenido: { severity: "critica", class: "condicion" },
   cron_acumulacion: { severity: "aviso", class: "condicion" },

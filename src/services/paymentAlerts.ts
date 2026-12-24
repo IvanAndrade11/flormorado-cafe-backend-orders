@@ -9,6 +9,7 @@ import {
   type AlertClass,
   type AlertKind,
   type AlertSeverity,
+  type ChargeIssue,
 } from "@/utils/constants";
 
 /**
@@ -39,6 +40,8 @@ export const UNREFLECTED_MS = 30 * MINUTE;
 export const UNRECONCILED_MS = 8 * HOUR;
 /** Un reembolso declarado que Mercado Pago no refleja. */
 export const UNCONFIRMED_MS = 24 * HOUR;
+/** Una suscripción se consulta al menos cada 29 horas: dos perdidas y margen. */
+export const SUBSCRIPTION_UNRECONCILED_MS = 60 * HOUR;
 /** El cron de pagos corre cada 15 minutos: tres pasadas perdidas. */
 export const CRON_SILENCE_MS = 45 * MINUTE;
 
@@ -202,7 +205,8 @@ export const decideCronAlerts = (args: {
 
 interface RuleRow {
   ref: string;
-  order_id: string;
+  order_id: string | null;
+  subscription_id?: string;
   since: string | null;
   amount: number | null;
   info: string | null;
@@ -272,6 +276,28 @@ const STORED_RULES: {
                 AND COALESCE((SELECT o.created_at FROM refund_movements o
                                WHERE o.id = m.corrects_id), m.created_at) >= ?1)`,
     since: (now) => iso(now - UNCONFIRMED_MS),
+  },
+  {
+    // El dinero de un mes entró y no hay pedido que despachar.
+    kind: "cobro_sin_pedido",
+    sql: `SELECT c.id AS ref, NULL AS order_id, c.subscription_id, c.updated_at AS since,
+                 c.amount, NULL AS info
+            FROM subscription_charges c
+           WHERE c.order_id IS NULL AND c.issue IS NULL
+             AND (c.payment_status IN (${sqlList(MP_PAYMENT_PAID)})
+                  OR c.payment_status_detail = 'accredited')
+             AND c.updated_at < ?1`,
+    since: (now) => iso(now - UNREFLECTED_MS),
+  },
+  {
+    kind: "suscripcion_sin_conciliar",
+    sql: `SELECT s.id AS ref, NULL AS order_id, s.id AS subscription_id,
+                 COALESCE(s.last_successful_check_at, s.created_at) AS since,
+                 s.amount, s.status AS info
+            FROM subscriptions s
+           WHERE s.status != 'cancelada'
+             AND COALESCE(s.last_successful_check_at, s.created_at) < ?1`,
+    since: (now) => iso(now - SUBSCRIPTION_UNRECONCILED_MS),
   },
 ];
 
@@ -389,6 +415,7 @@ export const evaluateAlerts = async (
         ref: row.ref,
         detail: {
           pedido: row.order_id,
+          ...(row.subscription_id ? { suscripcion: row.subscription_id } : {}),
           desde: row.since,
           monto: row.amount,
           ...(row.info ? { dato: row.info } : {}),
@@ -494,6 +521,44 @@ export const openOrphanPaymentAlert = async (
     criticalEmailStatement(env, at),
   ]);
   await deliverOutbox(env, now);
+};
+
+/**
+ * Un cobro mensual aprobado que una persona tiene que mirar. Va en el lote de
+ * quien marca el cobro, y solo se abre una vez: un cobro ya marcado no se
+ * vuelve a procesar.
+ */
+export const chargeAlertStatements = (
+  env: Env,
+  charge: {
+    chargeId: string;
+    subscriptionId: string;
+    /** El pedido que creó, si lo creó. */
+    orderId: string | null;
+    amount: number;
+    issue: ChargeIssue;
+  },
+  now: Date,
+): D1PreparedStatement[] => {
+  const at = now.toISOString();
+  return [
+    presentStatement(
+      env,
+      {
+        kind: "cobro_suscripcion",
+        ref: charge.chargeId,
+        detail: {
+          pedido: charge.orderId,
+          suscripcion: charge.subscriptionId,
+          desde: at,
+          monto: charge.amount,
+          dato: charge.issue,
+        },
+      },
+      at,
+    ),
+    criticalEmailStatement(env, at),
+  ];
 };
 
 /**

@@ -73,6 +73,12 @@ adminCustomers.patch("/:id/suppress", async (c) => {
   if (outcome.code === "cliente_no_encontrado") {
     return c.json({ error: "cliente_no_encontrado" }, 404);
   }
+  if (outcome.code === "suscripcion_activa") {
+    return c.json(
+      { error: outcome.code, suscripciones: outcome.suscripciones },
+      409,
+    );
+  }
 
   return c.json({
     ok: true,

@@ -4,3 +4,4 @@ export * from "./orders";
 export * from "./pricing";
 export * from "./mercadoPago";
 export * from "./alerts";
+export * from "./subscriptions";

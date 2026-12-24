@@ -8,6 +8,10 @@ import {
 } from "@/services/paymentEmails";
 import { isReminderHour } from "@/services/mpSchedule";
 import { sendEmail } from "@/services/resend";
+import {
+  renderSubscriptionDelivery,
+  renderSubscriptionEvent,
+} from "@/services/subscriptionEmails";
 import type { Env } from "@/types/env";
 
 /**
@@ -33,6 +37,10 @@ export const OUTBOX_KINDS = [
   "pago_atascado",
   // Al negocio, cuando se abre una alerta crítica. `ref`: la alerta.
   "alerta_critica",
+  // Al cliente, por cada cobro mensual que creó su pedido. `ref`: el pedido.
+  "entrega_suscripcion",
+  // Al cliente, la constancia de un cambio en su suscripción. `ref`: el evento.
+  "evento_suscripcion",
 ] as const;
 
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
@@ -76,6 +84,12 @@ const render = (
     return renderPaymentReminder(env, row.ref, now);
   }
   if (row.kind === "alerta_critica") return renderCriticalAlert(env, row.ref);
+  if (row.kind === "entrega_suscripcion") {
+    return renderSubscriptionDelivery(env, row.ref);
+  }
+  if (row.kind === "evento_suscripcion") {
+    return renderSubscriptionEvent(env, row.ref);
+  }
   return renderPaymentNotice(env, row.kind, row.ref);
 };
 
@@ -154,7 +168,10 @@ export const deliverOutbox = async (
 
     // El panel muestra el correo del cliente en `orders.email_status`, y las
     // alertas lo leen de ahí: mientras se reintenta no es una falla todavía.
-    if (row.kind === "confirmacion_pago") {
+    if (
+      row.kind === "confirmacion_pago" ||
+      row.kind === "entrega_suscripcion"
+    ) {
       const emailStatus =
         status === "enviado"
           ? "enviado"

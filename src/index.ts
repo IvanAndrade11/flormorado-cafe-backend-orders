@@ -7,11 +7,13 @@ import { adminAuth } from "@/middleware/adminAuth";
 import { rateLimitByIp } from "@/middleware/rateLimit";
 import {
   account,
+  accountSubscriptions,
   adminAccounts,
   adminAlerts,
   adminContactMessages,
   adminCustomers,
   adminOrders,
+  adminSubscriptions,
   contact,
   health,
   orders,
@@ -67,13 +69,13 @@ const adminCors = cors({
 
 // Cuentas de cliente (FMC-0048): a diferencia de storeCors necesita GET
 // (perfil, historial) además de POST, y el header Authorization para el
-// token de sesión.
+// token de sesión. PATCH es solo para cambiar una suscripción (FMC-0049).
 const accountCors = cors({
   origin: (origin, c) => {
     const allowed = parseAllowedOrigins(c.env as Env);
     return allowed.includes(origin) ? origin : null;
   },
-  allowMethods: ["GET", "POST", "OPTIONS"],
+  allowMethods: ["GET", "POST", "PATCH", "OPTIONS"],
   allowHeaders: ["Content-Type", "Authorization", "X-Turnstile-Token"],
   maxAge: 86400,
 });
@@ -133,6 +135,8 @@ app.route("/admin/customers", adminCustomers);
 app.route("/admin/contact-messages", adminContactMessages);
 app.route("/admin/accounts", adminAccounts);
 app.route("/admin/alerts", adminAlerts);
+app.route("/admin/subscriptions", adminSubscriptions);
+app.route("/account/subscriptions", accountSubscriptions);
 app.route("/account", account);
 app.route("/webhooks", webhooks);
 

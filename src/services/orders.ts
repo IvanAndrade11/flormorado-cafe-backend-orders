@@ -309,6 +309,8 @@ export interface OrderListItem {
   refunds_pending: number;
   // Alertas abiertas del pedido o de sus pagos.
   alerts_open: number;
+  // La suscripción que lo creó, para marcarlo en la lista.
+  subscription_id: string | null;
 }
 
 export interface ListOrdersArgs {
@@ -365,7 +367,7 @@ export const listOrders = async (
   const [rows, countRow] = await Promise.all([
     env.DB.prepare(
       `SELECT id, created_at, customer_name, customer_surname, city, total, payment_method, status,
-              email_status,
+              email_status, subscription_id,
               (SELECT COUNT(*) FROM mp_payments p
                 WHERE p.order_id = orders.id
                   AND p.refund_case IN ${REFUND_UNSETTLED}) AS refunds_pending,
@@ -432,6 +434,9 @@ export interface OrderRow {
   // La versión del dinero: el panel la devuelve al registrar un movimiento de
   // reembolso, para que no se decida sobre cifras que ya cambiaron.
   mp_state_stamp: string | null;
+  // La suscripción que creó el pedido y qué entrega es (`migrations/0015`).
+  subscription_id: string | null;
+  subscription_delivery: number | null;
 }
 
 export interface OrderItemRow {
