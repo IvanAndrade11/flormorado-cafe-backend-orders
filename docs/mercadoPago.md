@@ -355,6 +355,13 @@ El reembolso adeudado lo abre el sistema, una vez por motivo y por pago:
 - entra un pago aprobado en un pedido cancelado (`pedido_cancelado`);
 - el negocio cancela un pedido ya pagado (`pedido_cancelado`).
 
+Da igual si el negocio devuelve antes o después de cancelar. Al cancelar un pedido
+cuyo pago Mercado Pago ya reembolsó del todo, el adeudado nace por lo reembolsado y
+el caso queda `resuelto`: no hay que registrar nada, y la alerta
+`reembolso_excedido` que hubiera abierto la devolución se cierra sola. Si solo se
+devolvió una parte, queda abierto por el resto. Un reembolso sin cancelar el pedido
+sí hay que registrarlo.
+
 Y lo abre el negocio, por el total o por una parte, cuando lo pide el cliente
 (`solicitud_cliente`).
 
@@ -431,7 +438,7 @@ primero en el outbox.
 | `cambio_en_pedido_cerrado` | Según cambio | Evento    | Aparece una incidencia (`mp_anomaly`) en un pedido pagado o cancelado. Es crítica si es `pago_aplicado_cambio` (posible contracargo) | Pedido    |
 | `incidencia_mp`            | Aviso        | Condición | Un pedido sin pagar tiene una incidencia: otro monto, centavos o respuestas que cambian                                              | Pedido    |
 | `pedido_sin_conciliar`     | Aviso        | Condición | Un pedido sin pagar lleva más de 8 h sin una consulta exitosa, o había perdido su próxima revisión                                   | Pedido    |
-| `reembolso_excedido`       | Aviso        | Condición | Se devolvió más de lo adeudado. También cuando se reembolsa en Mercado Pago sin haber registrado antes lo adeudado                   | Pago      |
+| `reembolso_excedido`       | Aviso        | Condición | Se devolvió más de lo adeudado. También cuando se reembolsa en Mercado Pago sin registrar lo adeudado ni cancelar el pedido          | Pago      |
 | `reembolso_sin_confirmar`  | Aviso        | Condición | Una declaración de hace más de 24 h sigue sin reflejarse en Mercado Pago                                                             | Pago      |
 | `cron_detenido`            | Crítica      | Condición | La última ejecución del cron de pagos tiene más de 45 min                                                                            | —         |
 | `cron_acumulacion`         | Aviso        | Condición | Más de 12 vencidos en dos ejecuciones seguidas                                                                                       | —         |
