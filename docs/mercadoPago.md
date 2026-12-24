@@ -255,16 +255,16 @@ un cambio que no ocurrió.
   cualquier pedido; mientras se reintenta dice `reintentando: …` y no alerta. Si es
   un aviso al negocio, la alerta lo trae en su propia sección.
 
-| Tipo                     | A quién | Cuándo                                                                      |
-| ------------------------ | ------- | --------------------------------------------------------------------------- |
-| `confirmacion_pago`      | Cliente | Al confirmarse el pago                                                      |
-| `recordatorio_pago`      | Cliente | Una hora después del pedido, si sigue sin pagar (una vez por pedido)        |
-| `reembolso_pendiente`    | Negocio | Cobro doble, o pago aprobado en un pedido cancelado                         |
-| `recordatorio_reembolso` | Negocio | Un reembolso lleva más de 3 días abierto (una vez por cada vez que se abre) |
-| `pago_atascado`          | Negocio | Un pago lleva más de 48 horas en curso (una vez por pedido)                 |
-| `alerta_critica`         | Negocio | Se abre una alerta crítica (una vez por incidencia)                         |
-| `entrega_suscripcion`    | Cliente | Un cobro mensual creó su pedido                                             |
-| `evento_suscripcion`     | Cliente | Constancia de un cambio en su suscripción                                   |
+| Tipo                     | A quién | Cuándo                                                                              |
+| ------------------------ | ------- | ----------------------------------------------------------------------------------- |
+| `confirmacion_pago`      | Cliente | Al confirmarse el pago                                                              |
+| `recordatorio_pago`      | Cliente | Una hora después del pedido, si sigue sin pagar (una vez por pedido)                |
+| `reembolso_pendiente`    | Negocio | Cobro doble, o pago aprobado en un pedido cancelado                                 |
+| `recordatorio_reembolso` | Negocio | Un reembolso lleva más de 3 días abierto (una vez por cada vez que se abre)         |
+| `pago_atascado`          | Negocio | Un pago lleva más de 48 horas en curso (una vez por pedido)                         |
+| `alerta_critica`         | Negocio | Se abre una alerta crítica (una vez por incidencia)                                 |
+| `entrega_suscripcion`    | Cliente | Un cobro mensual creó su pedido                                                     |
+| `evento_suscripcion`     | Cliente | Un cambio que toca el cobro o que no hizo él, o la tarjeta rechazada al suscribirse |
 
 Los avisos de reembolso se arman al enviarse: el recordatorio dice lo que **falta**
 por devolver, no lo que se debía al principio.
@@ -457,7 +457,12 @@ a las suscripciones nuevas, porque cada una guarda su precio.
 3. El cliente escribe su tarjeta y autoriza en la página de Mercado Pago, y vuelve a
    `/cuenta/suscripciones?suscripcion=SUS-…`. La página pide
    `GET /account/subscriptions/:id`, que consulta a Mercado Pago mientras siga `pendiente`.
-4. Ya autorizada pasa a `activa` y sale la constancia de alta.
+4. Ya autorizada pasa a `activa`. Como el primer cobro cae enseguida, el alta y la primera
+   entrega van en **un solo correo** (`entrega_suscripcion`, con la bienvenida). El de
+   activación espera 30 minutos (`SUBSCRIPTION_WELCOME_WAIT_MS`) y solo sale aparte si el
+   cobro tarda más, lo rechazan o el cliente la pausa antes. El que salga es el acuse de
+   recibo del art. 50 (lit. d) de la Ley 1480: lleva el plazo de entrega, el precio con
+   impuestos, el envío y la forma de pago, y no puede salir después del día siguiente.
 
 **El correo de pago tiene que ser el de la cuenta de Mercado Pago con que se paga**, o el
 que escriba allá: si no coinciden, Mercado Pago rechaza el pago. Por eso se pide aparte y
@@ -473,6 +478,17 @@ formas.
 y después aquí: si el enlace siguiera vivo, alguien podría autorizar un cobro que aquí ya
 no existe. Se borra la copia de los datos personales, porque no hubo contrato ni cobro, y
 no se le escribe a nadie.
+
+**Si la tarjeta se rechaza en el primer cobro, Mercado Pago la cancela en ese momento**, y
+según su documentación una cancelada no se puede reactivar. Aquí queda igual que la
+anterior, `sin_completar` y sin datos personales, y la página del cliente le explica el
+rechazo y le ofrece suscribirse de nuevo. Sale en su lista hasta que cree otra. Los reintentos (`recycling`) solo son de los
+meses siguientes, aunque ese primer cobro también se quede en `recycling`.
+
+Ahí sí se le escribe, **un correo por cuenta cada 6 horas** (`queueRejectionNotice`), con
+el enlace al formulario y el mismo café ya elegido. La página de Mercado Pago le sigue
+ofreciendo «otro medio de pago» que nunca funciona, y sin el correo se queda ahí. No lleva
+nombre ni dirección, que ya se borraron, y no sale si el cliente ya creó otra.
 
 ### Cada mes
 
@@ -526,9 +542,28 @@ negocio) hacen lo mismo y dejan quién lo hizo.
   cobrado: ese pedido ya existe.
 - Cancelar no se puede deshacer. Según su documentación, Mercado Pago cancela sola la que
   pasa 90 días pausada.
-- **Cada cambio le deja una constancia por correo al cliente** (`evento_suscripcion`),
-  también si lo hizo el negocio o Mercado Pago. De una dirección o un celular nuevos, el
-  registro solo guarda que cambiaron, nunca el dato.
+- **El correo al cliente (`evento_suscripcion`) sale solo si el cambio toca el cobro o no
+  lo hizo él.** Todos salen del cupo de 100 al día de Resend:
+
+  | Cambio                              | Lo hizo el cliente           | Lo hizo el negocio o Mercado Pago |
+  | ----------------------------------- | ---------------------------- | --------------------------------- |
+  | Activar                             | Con el de la primera entrega | —                                 |
+  | Cancelar                            | Correo                       | Correo                            |
+  | Tarjeta rechazada al suscribirse    | —                            | Correo, uno por cuenta cada 6 h   |
+  | Pausar o reanudar                   | Correo, con límite           | Correo, con límite                |
+  | Café, molienda, celular o dirección | Sin correo                   | Correo, con límite                |
+
+  Por qué, y cómo funciona el límite:
+  - Lo que el cliente cambia de su entrega ya lo vio en pantalla, y el correo de esa
+    entrega trae el café, la molienda y la dirección antes de despacharla.
+  - **El límite** (`SUBSCRIPTION_NOTICE_GAP_HOURS`, 6 horas, por suscripción): el primero
+    sale de inmediato y los que sigan se juntan en uno, que sale al cumplirse el plazo y
+    dice en qué quedó. Pausar y reanudar van juntos; los cambios de la entrega, aparte.
+  - Cancelar pasa una sola vez por suscripción, así que sale siempre y de inmediato, y
+    quita los que estuvieran esperando.
+
+- Todo cambio queda en `subscription_events`, lleve correo o no. De una dirección o un
+  celular nuevos solo guarda que cambiaron, nunca el dato.
 - Toda escritura exige la versión que se leyó (`state_stamp`), igual que el dinero de un
   pedido, y una respuesta más vieja que la última aplicada no cambia nada. Una cancelada
   no revive.
@@ -565,7 +600,10 @@ Con la vendedora y la compradora de prueba, igual que las compras sueltas:
 
 1. Aplica la migración: `npx wrangler d1 migrations apply flormorado-orders --local`.
 2. El correo de Mercado Pago del formulario tiene que ser **el de la compradora de
-   prueba**, y se paga con una tarjeta de crédito de prueba a nombre de `APRO`.
+   prueba** (`test_user_…@testuser.com`), y se paga con una tarjeta de crédito de prueba a
+   nombre de `APRO`. El formulario llega con el correo de la cuenta de la tienda: hay que
+   cambiarlo. Con uno real, Mercado Pago responde `400 Both payer and collector must be
+real or test users` y no hay enlace para autorizar (visto el 2026-12-24).
 3. En local Mercado Pago no devuelve a la tienda: exige una dirección `https`, así que se
    le manda la suya. Abre tú `http://localhost:4321/cuenta/suscripciones`.
 4. El café tiene que tener `suscripcion: true` en el catálogo que lee el backend. Antes de
@@ -585,17 +623,40 @@ curl "http://localhost:8787/cdn-cgi/local/scheduled?cron=*/15+*+*+*+*"
 
 La documentación de Mercado Pago no lo dice, o lo dice a medias (leída el 2026-12-23):
 
-- [ ] **Cuándo cae el primer cobro** después de autorizar: de inmediato o a la hora.
+- [x] **Cuándo cae el primer cobro** después de autorizar: de inmediato (sandbox,
+      2026-12-24, `SUS-20261224-002`). La página de Mercado Pago ya dice «Pagaste», y el
+      siguiente queda para el mismo día del mes que viene.
 - [ ] **Si aparece un cobro mínimo de validación** («Recurring payment validation»), que se
       reembolsa solo. Si llegara como un cobro mensual más, abriría la alerta
-      `monto_no_coincide`; habría que reconocerlo y dejarlo pasar.
+      `monto_no_coincide`; habría que reconocerlo y dejarlo pasar. En el sandbox no
+      apareció (2026-12-24): falta verlo con una tarjeta real.
 - [ ] Si `X-Idempotency-Key` evita una segunda autorización.
 - [ ] El monto mínimo en pesos.
-- [ ] Si el pago mensual trae nuestra referencia (`external_reference`). No hace falta: sin
-      ella se encuentra por el número del pago.
-- [ ] Si reanudar cobra de inmediato o espera a la fecha siguiente.
+- [x] Si el pago mensual trae nuestra referencia (`external_reference`): sí, el número de
+      la suscripción, tanto en el cobro como en el pago (sandbox, 2026-12-24).
+- [x] La comisión: la misma de la tarjeta en compras sueltas. De $42.200 descontó $2.606 de
+      comisión y llegaron $38.786 después de retenciones (sandbox, 2026-12-24).
+- [x] Si reanudar cobra de inmediato o espera a la fecha siguiente: **espera**, si se
+      reanuda antes de esa fecha. Pausada y reanudada el mismo día del primer cobro, no
+      hubo otro y el siguiente siguió para el 24 de enero (sandbox, 2026-12-24).
+- [ ] Qué pasa al reanudar **después** de la fecha en que tocaba cobrar: si cobra ese mes
+      de inmediato o espera al siguiente. No se puede adelantar en pruebas.
+- [x] Cancelar desde la cuenta: Mercado Pago la deja en `cancelled` en el momento y no hay
+      más cobros. Sigue devolviendo la fecha del cobro que ya no hará, por eso aquí se
+      borra (`next_payment_date`). El pedido ya pagado sigue su curso (sandbox, 2026-12-24).
+- [x] El alta en un solo correo: con `SUS-20261224-003` solo se envió el de la primera
+      entrega, `FM-20261224-002` (sandbox, 2026-12-24).
+- [x] Un rechazo en el primer cobro (`OTHE`): `SUS-20261224-004` quedó cancelada en Mercado
+      Pago y aquí, sin pedido, sin cobro y sin correo (sandbox, 2026-12-24).
+- [x] «Elegir otro medio de pago» en la página del rechazo: **ya no deja pagar**. Con dos
+      tarjetas `APRO` respondió «No pudimos procesar tu pago», sin crear otro pago ni otro
+      cobro. El cliente tiene que suscribirse de nuevo (sandbox, 2026-12-24).
 - [ ] Qué se ve al autorizar con un correo distinto del que se escribió en la tienda.
-- [ ] Un reembolso de una entrega, hecho en el panel de Mercado Pago.
+- [x] Un reembolso de una entrega, hecho en el panel de Mercado Pago: el pedido cancelado
+      quedó con su devolución resuelta y la suscripción siguió activa, con la misma fecha
+      de cobro. El **cobro** de la suscripción sigue en `approved` en Mercado Pago: la
+      devolución solo aparece en el **pago**, y de ahí la leen la cuenta y el panel
+      (`SUS-20261224-006`, sandbox, 2026-12-24).
 - [ ] **La renovación del mes siguiente.** No se puede adelantar en pruebas: se comprueba
       con el primer cobro real.
 
