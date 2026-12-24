@@ -33,6 +33,7 @@ El negocio cobra de tres formas: **contraentrega**, **llave BRE-B** y, desde `FM
 - **Guardarlo** en D1 antes de intentar cualquier notificación, para que un fallo de correo nunca signifique un pedido perdido.
 - **Registrar al cliente** en una ficha por su documento, con su consentimiento vigente para recibir novedades.
 - **Ligar el pedido a la cuenta del cliente**, si la tiene: una cuenta es un correo verificado con un código, sin contraseña.
+- **Cobrar una suscripción mensual** (`FMC-0049`): el mismo café cada mes con 10 % menos y cobro automático en Mercado Pago. Cada cobro aprobado crea un pedido normal, ya pagado, y el cliente la pausa o la cancela cuando quiera desde su cuenta.
 - **Indicar cómo pagar** por BRE-B: la llave y el titular de la empresa van en la respuesta y en el correo.
 - **Cobrar con Mercado Pago** (`FMC-0049`, Checkout Pro vía Orders API): abre una sola orden de pago por pedido, confirma el pago por el webhook, el regreso del comprador o el cron, cancela a las 26 horas el pedido que nunca se pagó sin tocar uno con un PSE en curso, y lleva el rastro de los reembolsos, que se hacen a mano en Mercado Pago, como movimientos que no se editan. El cron de pagos revisa solo lo que le toca, con un calendario por pedido y un presupuesto que no pasa de los límites del plan gratuito. Los correos que dependen del pago salen por un outbox con reintentos, y el comprador que dejó su pedido sin pagar recibe un recordatorio con el enlace para volver a su pago. Detalle en [`docs/mercadoPago.md`](docs/mercadoPago.md).
 - **Notificar** al cliente por correo y al negocio con un resumen cada hora, de 8am a 8pm.
@@ -57,7 +58,7 @@ El plan completo, con el avance por paso, vive en el [plan de trabajo](https://c
 | 7    | Canal de WhatsApp por la API de Meta (`FMC-0024`) | 🚫 Descartado — Meta no aprobó la verificación del negocio |
 | 8    | Endurecimiento: límite de tasa, Turnstile y alertas (`FMC-0021`) | 🔨 En curso |
 
-Pago con tarjeta, PSE o Bancolombia por Mercado Pago (`FMC-0049`): 🔨 en curso. La primera entrega cubre las compras sueltas; la segunda, la suscripción mensual.
+Pago con tarjeta, PSE o Bancolombia por Mercado Pago (`FMC-0049`): 🔨 en curso. La primera entrega, las compras sueltas, está en producción desde el 2026-12-22 con su flag apagado; la segunda, la suscripción mensual, tiene listo el backend y falta la tienda.
 
 Fuera del plan por fases: el endpoint `POST /contact` (`FMC-0019`), que guarda y reenvía los mensajes del formulario de contacto del frontend al correo del negocio. ✅ Completo.
 
@@ -91,12 +92,12 @@ Servicio HTTP en capas separadas por responsabilidad, siguiendo la misma organiz
 src/
 ├── index.ts          → app de Hono, CORS y crons (resumen y alertas cada hora; pagos cada 15 min)
 ├── middleware/        → adminAuth (clave del panel) y rateLimit (límite por IP)
-├── routes/            → health, orders, contact, account, admin*, webhooks
-├── schemas/           → validación Zod del pedido, el contacto, el catálogo y el panel
-├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile, mercadoPago (API de Orders), mpOrders (pagos de pedidos), mpRefunds y refundMovements (reembolsos y sus movimientos), paymentAlerts (alertas de pagos), mpSchedule (calendario de conciliación), paymentsCron y cronBudget (cron de pagos y su presupuesto), outbox y paymentEmails (correos con reintento), paymentReminders (recordatorio al comprador)
+├── routes/            → health, orders, contact, account, accountSubscriptions, admin*, webhooks
+├── schemas/           → validación Zod del pedido, el contacto, la suscripción, el catálogo y el panel
+├── services/          → orders (D1), customers, contactMessages, catalog, payments, resend, digest, alerts, turnstile, mercadoPago (API de Orders), mpOrders (pagos de pedidos), mpRefunds y refundMovements (reembolsos y sus movimientos), paymentAlerts (alertas de pagos), mpSchedule (calendario de conciliación), paymentsCron y cronBudget (cron de pagos y su presupuesto), outbox y paymentEmails (correos con reintento), paymentReminders (recordatorio al comprador), subscriptions (alta y consultas de una suscripción), subscriptionSync (su estado, sus cobros y sus cambios) y subscriptionEmails
 ├── templates/         → correo al cliente, aviso de contacto, resumen y avisos al negocio
 ├── types/             → bindings del Worker
-└── utils/constants/   → ciudades, estados, reglas de precio
+└── utils/constants/   → ciudades, estados, reglas de precio y de la suscripción
 migrations/            → esquema de D1, una migración por cambio
 ```
 
@@ -123,7 +124,7 @@ La regla es separar **lo que se prueba** de **lo que se declara**. El celular y 
 - **Cómo se liga un pedido a una cuenta:** si se hizo con la sesión iniciada, a esa cuenta, aunque el correo escrito sea otro. Si no, a la cuenta cuyo correo coincide. Al verificar un correo, la cuenta reclama los pedidos de invitado hechos con él que no tenían dueño.
 - **Cambio de correo:** desde la cuenta, con un código que llega al correo nuevo. Queda el historial de correos, se cierran las demás sesiones y el correo anterior recibe un aviso.
 - **Riesgo aceptado:** quien reciba una dirección que antes fue de otra persona (un correo reciclado) reclama los pedidos de invitado sin dueño hechos con ella, pero nunca los que ya tenía una cuenta.
-- **Supresión:** suprimir una ficha también anonimiza las cuentas que hicieron sus pedidos. Si la persona vuelve con el mismo correo, empieza con una cuenta nueva y vacía.
+- **Supresión:** suprimir una ficha también anonimiza las cuentas que hicieron sus pedidos. Si la persona vuelve con el mismo correo, empieza con una cuenta nueva y vacía. Con una suscripción sin cancelar no se puede suprimir (`FMC-0049`): Mercado Pago le seguiría cobrando.
 - **Novedades por WhatsApp, a mano (`FMC-0024`).** Meta no aprobó la verificación del negocio, así que no hay envío automático por la API. La casilla de novedades y el consentimiento siguen igual, pero las novedades las manda el negocio desde su celular con la app de WhatsApp, usando la lista de clientes del panel (filtro «Autorizadas»). Por eso el consentimiento sigue versionado y revocable desde el panel.
 - **Columnas que ya nada usa:** `orders.bre_key` (la llave BRE-B que escribía el cliente, que el checkout dejó de pedir en `FMC-0025`; los pedidos anteriores la conservan), `orders.notify_whatsapp` (la casilla «confirmación también por WhatsApp», retirada) y `orders.whatsapp_status` (el estado del envío por la API). Siguen en la base porque quitar una columna no es aditivo; se borran en una migración posterior si hace falta.
 
@@ -235,7 +236,7 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `GET`  | `/health` | Verifica que el servicio está arriba. Abierto a cualquier origen |
 | `POST` | `/orders` | Crea un pedido. Solo acepta llamadas desde los orígenes autorizados. Con `Authorization: Bearer <token>` de una cuenta, el pedido queda en esa cuenta; un token inválido se ignora y el pedido se crea igual |
 | `GET`  | `/orders/:id/pago?llave=<idempotencyKey>` | Estado del pago de un pedido de Mercado Pago, para la página a la que vuelve el comprador: `{pedido, estado, estadoPago, total, pagoUrl, pagoVence}`. `estadoPago` es `aprobado`, `pendiente`, `rechazado` o `sin_pago`; `pagoUrl` trae el enlace de la misma orden para reintentar cuando aplica (`null` si Mercado Pago no respondió completo, porque el pedido podría estar pagado), y `pagoVence` hasta cuándo se puede empezar a pagar. Consulta a Mercado Pago mientras el pedido siga sin pagar. Con otra llave o un pedido de otro método responde `404` |
-| `POST` | `/webhooks/mercadopago` | Avisos de Mercado Pago sobre órdenes (tópico `order`) y pagos (tópico `payment`). Verifica la firma y responde siempre `200`; lo demás se consulta en segundo plano. Sin CORS: llama el servidor de Mercado Pago |
+| `POST` | `/webhooks/mercadopago` | Avisos de Mercado Pago sobre órdenes (tópico `order`), pagos (`payment`) y suscripciones (`subscription_preapproval` y `subscription_authorized_payment`). Verifica la firma y responde siempre `200`; lo demás se consulta en segundo plano. Sin CORS: llama el servidor de Mercado Pago |
 | `POST` | `/contact` | Guarda y reenvía un mensaje del formulario de contacto al correo del negocio. Devuelve `radicado` y `fecha`, que la Ley 1480 exige entregarle al cliente por cada PQR. Solo acepta llamadas desde los orígenes autorizados |
 | `GET`  | `/admin/orders` | Lista pedidos (`limit`, `offset`, `status`, `reembolso` y `q`, que busca por número de pedido, documento, celular, correo o nombre completo). `reembolso` es la situación del reembolso de algún pago: `abierto`, `por_verificar`, `resuelto` o `excedido`, o `pendiente` para todos los que faltan por cerrar. `alertas=1` deja solo los que tienen alguna alerta abierta. Cada fila trae `refunds_pending` y `alerts_open`. Requiere `Authorization: Bearer <ADMIN_PASSWORD>` |
 | `GET`  | `/admin/orders/:id` | Detalle de un pedido: productos, historial de estado y notificaciones; en Mercado Pago, además, `payments` (con su reembolso derivado), `refundMovements`, `refundHistory` y `alerts` (las abiertas) |
@@ -244,10 +245,13 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `GET`  | `/admin/alerts` | Lista las alertas de pagos (`estado`: `abiertas`, `cerradas` o `todas`; `limit`, `offset`). Devuelve `alertas`, `total`, `abiertas` y `sinVer` |
 | `PATCH` | `/admin/alerts/:id/acknowledge` | Marca una alerta como vista, sin cerrarla |
 | `PATCH` | `/admin/alerts/:id/resolve` | Cierra una alerta de evento con una `nota`. Las de condición las cierra el cron |
+| `GET`  | `/admin/subscriptions` | Lista las suscripciones (`limit`, `offset`, `estado` = `pendiente`, `activa`, `pausada` o `cancelada`, y `q`, que busca por número, documento, celular, correo o nombre completo). Cada fila trae `deliveries` (entregas hechas) y `agotado` (su café está sin stock; `null` si no se pudo leer el catálogo) |
+| `GET`  | `/admin/subscriptions/:id` | Detalle de una suscripción: `suscripcion`, `cobros` (con el pedido que creó cada uno) y `eventos` (qué cambió, cuándo y quién) |
+| `PATCH` | `/admin/subscriptions/:id` | Cambia una suscripción a nombre del negocio, con el mismo cuerpo que la ruta de la cuenta. Devuelve el detalle |
 | `GET`  | `/admin/customers` | Lista fichas con pedidos y total comprado calculados desde `orders` (`limit`, `offset`, `marketing` = `1` autorizadas o `0` de baja, y `q`, que busca por nombre completo, documento, y cualquier celular o correo usado en sus pedidos o en sus cuentas) |
 | `GET`  | `/admin/customers/:id` | Detalle de una ficha: sus datos, su historial de pedidos con lo que respondió en la casilla de novedades (prueba del consentimiento), los `celulares` y `correos` que ha usado y las `cuentas` que hicieron sus pedidos, con sus correos anteriores |
 | `PATCH` | `/admin/customers/:id/opt-out` | Da de baja las novedades de un cliente (Ley 1581) |
-| `PATCH` | `/admin/customers/:id/suppress` | Atiende una solicitud de supresión: anonimiza la ficha y las cuentas que hicieron sus pedidos, y borra los mensajes de contacto de todos sus correos. Devuelve `mensajesBorrados` y `cuentasCerradas`. Los pedidos se conservan (soporte contable) |
+| `PATCH` | `/admin/customers/:id/suppress` | Atiende una solicitud de supresión: anonimiza la ficha y las cuentas que hicieron sus pedidos, y borra los mensajes de contacto de todos sus correos. Devuelve `mensajesBorrados` y `cuentasCerradas`. Los pedidos se conservan (soporte contable). Con una suscripción sin cancelar responde `409` |
 | `PATCH` | `/admin/accounts/:id/close-sessions` | Cierra todas las sesiones de una cuenta y descarta sus códigos pendientes. La cuenta, la ficha y los pedidos no cambian |
 | `GET`  | `/admin/contact-messages` | Lista los mensajes del formulario de contacto, los más recientes primero (`limit`, `offset`; devuelve `total`, `FMC-0055`) |
 | `PATCH` | `/admin/contact-messages/:id/status` | Marca un mensaje como `atendido` o `nuevo` |
@@ -257,6 +261,10 @@ Para correr un solo archivo de pruebas: `npx vitest run src/services/orders.test
 | `GET`  | `/account/me` | Correo de la cuenta y, para precargar el checkout, nombre, apellido, celular y ciudad de su último pedido. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 | `GET`  | `/account/orders` | Historial de pedidos de la cuenta, con cómo va el pago de los de Mercado Pago sin pagar (`payment_state`) y el medio con que se pagaron los demás (`paid_method_type`, `paid_method_id`). Con `limit` (hasta 50) y `offset` va por partes; sin `limit` van todos. `total` trae cuántos son. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 | `GET`  | `/account/orders/:id` | Detalle de un pedido de la cuenta: productos, desglose del total y dirección de entrega, y con qué llave y hasta cuándo se puede retomar su pago (`payment_key`, `payment_expires_at`). Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `POST` | `/account/subscriptions` | Crea una suscripción mensual y devuelve `{token, suscripcion, autorizarUrl}`; `autorizarUrl` es donde el cliente escribe su tarjeta (`null` si Mercado Pago no respondió). Con la misma llave de idempotencia devuelve la que ya creó, con `yaExistia: true`. Requiere `Authorization: Bearer <token>` |
+| `GET`  | `/account/subscriptions` | Las suscripciones de la cuenta, sin las que nunca se autorizaron. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `GET`  | `/account/subscriptions/:id` | Una suscripción con sus `cobros` y el pedido de cada uno. Mientras siga `pendiente` consulta a Mercado Pago y trae `autorizarUrl`. Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
+| `PATCH` | `/account/subscriptions/:id` | `{accion: "pausar"}`, `"reanudar"` o `"cancelar"`; o `{accion: "actualizar"}` con lo que cambie entre `grinding`, `phone`, `delivery` y `productId` (solo por un café con el mismo cobro mensual). Requiere `Authorization: Bearer <token>`. Devuelve un token renovado |
 | `POST` | `/account/email` | Pide el cambio de correo: manda un código al correo nuevo. Requiere `Authorization: Bearer <token>` |
 | `POST` | `/account/email/verify` | Verifica el código del cambio, cambia el correo, cierra las demás sesiones, avisa al correo anterior y devuelve `{token, correo}`. Requiere `Authorization: Bearer <token>` |
 
@@ -295,6 +303,8 @@ Respuestas de `/admin/*`:
 | `404`  | El pedido, pago, movimiento, cliente, alerta o mensaje no existe |
 | `409`  | `PATCH .../orders/:id/status` con una transición que no aplica al estado o método de pago actuales; la respuesta incluye `permitidos` con los estados válidos. Si otro cambio de estado llegó en medio, `permitidos` viene vacío y hay que recargar el pedido (`FMC-0055`) |
 | `409`  | `POST .../movements`: el pedido cambió desde que se cargó (`pedido_cambio`), el movimiento devolvería de más (`saldo_proyectado_negativo`, con las cifras; se acepta con `confirmar: true`), o no aplica (`monto_supera_pago`, `correccion_negativa`, `correccion_invalida`, `sin_reembolso_abierto`, `pago_no_cobrado`) |
+| `409`  | `PATCH .../customers/:id/suppress` con una suscripción sin cancelar (`suscripcion_activa`, con sus números en `suscripciones`) |
+| `409` / `503` | `PATCH .../subscriptions/:id`: los mismos casos que la ruta de la cuenta |
 | `409`  | `PATCH .../alerts/:id/resolve` con una alerta que cierra el cron (`alerta_de_condicion`) o que ya estaba cerrada (`alerta_cerrada`) |
 
 Respuestas de `/account/*`:
@@ -305,7 +315,10 @@ Respuestas de `/account/*`:
 | `401`  | Una ruta con sesión sin `Authorization: Bearer <token>` válido (`no_autorizado`), o el código no coincidió (`codigo_incorrecto`, con `intentosRestantes`) |
 | `403`  | Turnstile rechazó el token (o no llegó y es obligatorio) |
 | `404`  | `/account/orders/:id` con un pedido que no existe o no es de esa cuenta (`pedido_no_encontrado`). `/account/login` nunca responde 404 |
+| `404`  | `/account/subscriptions/:id` con una suscripción que no existe o no es de esa cuenta (`suscripcion_no_encontrada`) |
 | `409`  | `/account/email/verify` con un correo que ya es de otra cuenta (`correo_en_uso`) |
+| `409`  | Alta o cambio de una suscripción: `producto_inexistente`, `producto_agotado`, `producto_sin_suscripcion` o `monto_no_coincide` (con `actual`). En el alta, `limite_suscripciones`. En un cambio, `accion_invalida` (con `estado`) o `suscripcion_cambio`, que pide volver a cargarla |
+| `503`  | Alta o cambio de una suscripción sin Mercado Pago (`pasarela_no_disponible`) o sin catálogo (`catalogo_no_disponible`). No se guardó ni cambió nada aquí |
 | `410`  | El código ya no existe o venció (`codigo_no_encontrado` / `codigo_vencido`) |
 | `429`  | Demasiadas peticiones desde la misma IP o para el mismo correo, demasiados intentos fallidos del código (`intentos_agotados`), o tope diario de códigos (`limite_diario`, con `alcance`: `correo` o `general`, y `disponibleDesde`) |
 | `502`  | No se pudo enviar el código por correo |
@@ -323,6 +336,7 @@ El CI despliega solo: cada push a `main` corre los 5 checks y, si pasan, **aplic
 - **`FMC-0053` se mezcla aquí primero y la tienda se despliega después.** La tienda anterior funciona con este backend (`/register` es alias de `/login` y las respuestas conservan su forma), pero la nueva necesita el encabezado `Authorization` en `/orders` y las rutas de cambio de correo.
 - **`FMC-0054` va al revés: primero se despliega la tienda y después se mezcla aquí.** Este backend lee el catálogo de `/catalogo.json`, que publica la tienda; si se mezcla antes, los pedidos entran sin precio verificado hasta el deploy de la tienda. Unos días después de confirmar que los pedidos entran con precio verificado, se borran el secreto `CONFIGCAT_SDK_KEY` y el flag `storeProducts` de ConfigCat.
 - **`FMC-0049` se mezcla aquí primero, sin los secretos de Mercado Pago.** Así el pago con Mercado Pago queda apagado (`503`) aunque el código esté publicado, y la tienda anterior no lo ofrece. Después: secretos, webhook en «Tus integraciones» (eventos **Order** y **Pagos**), deploy de la tienda y encender su flag. El mismo merge suma el cron de pagos (`*/15 * * * *`) en `wrangler.toml`. Pasos en [`docs/mercadoPago.md`](docs/mercadoPago.md).
+- **La suscripción (`FMC-0049`, segunda entrega) también se mezcla aquí primero.** La `0015_subscriptions` es aditiva: tres tablas nuevas y dos columnas vacías en `orders`. Usa los secretos que ya están; en «Tus integraciones» hay que sumar el evento **Planes y suscripciones**. Nadie puede suscribirse hasta que la tienda nueva se publique con su flag encendido y el catálogo marque los cafés con `suscripcion: true`.
 
 ---
 

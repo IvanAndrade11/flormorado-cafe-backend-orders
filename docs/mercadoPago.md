@@ -2,8 +2,8 @@
 
 Pago con tarjeta (crédito, débito o prepago), PSE o Transferencia con Bancolombia
 en las compras sueltas, con **Checkout Pro vía Orders API**. Se suma a contraentrega y BRE-B; no los reemplaza. La
-suscripción mensual es la segunda entrega del mismo ticket y se documenta aquí
-cuando llegue.
+segunda entrega del ticket es la [suscripción mensual](#suscripción-mensual), con cobro
+automático.
 
 ## Por qué Orders y no Preferences
 
@@ -263,6 +263,8 @@ un cambio que no ocurrió.
 | `recordatorio_reembolso` | Negocio | Un reembolso lleva más de 3 días abierto (una vez por cada vez que se abre) |
 | `pago_atascado`          | Negocio | Un pago lleva más de 48 horas en curso (una vez por pedido)                 |
 | `alerta_critica`         | Negocio | Se abre una alerta crítica (una vez por incidencia)                         |
+| `entrega_suscripcion`    | Cliente | Un cobro mensual creó su pedido                                             |
+| `evento_suscripcion`     | Cliente | Constancia de un cambio en su suscripción                                   |
 
 Los avisos de reembolso se arman al enviarse: el recordatorio dice lo que **falta**
 por devolver, no lo que se debía al principio.
@@ -424,6 +426,179 @@ Es un `POST` porque siempre agrega una fila.
   `503 catalogo_no_disponible`, porque un cobro automático no puede usar un precio
   que nadie verificó.
 
+## Suscripción mensual
+
+La segunda entrega del ticket: el mismo café cada mes, con cobro automático a una
+tarjeta de crédito. Va por la API de suscripciones de Mercado Pago (`/preapproval`), no
+por Orders. En Colombia solo acepta **tarjeta de crédito** (o el saldo en Mercado Pago,
+si el cliente entra con su cuenta); no hay PSE ni Bancolombia.
+
+| Qué          | Cómo                                                                                                                                  |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Qué se vende | Un café del catálogo con `suscripcion: true`, 1 o 2 bolsas al mes                                                                     |
+| Precio       | 10 % menos que el catálogo del día del alta, más el envío con la regla de siempre. Queda congelado: un cambio del catálogo no lo toca |
+| Regalo       | En la primera entrega. Es un texto en los correos y en el resumen; el negocio lo empaca a mano                                        |
+| Quién puede  | Solo con cuenta (correo verificado). Hasta 5 suscripciones sin cancelar por cuenta                                                    |
+| Permanencia  | Ninguna. Se pausa, se reanuda y se cancela desde la cuenta o desde el panel                                                           |
+
+El 10 % y las bolsas son constantes (`src/utils/constants/subscriptions.ts`) que tienen
+que coincidir con las de la tienda y con los términos publicados. Cambiarlas solo afecta
+a las suscripciones nuevas, porque cada una guarda su precio.
+
+### El alta
+
+1. La tienda manda `POST /account/subscriptions` con el café, la molienda, las bolsas,
+   los datos de entrega, el **correo con que va a pagar en Mercado Pago** y el cobro
+   mensual que el cliente vio (`declaredAmount`). Si no coincide con el catálogo responde
+   `409 monto_no_coincide`, con el valor de hoy (`actual`).
+2. Se guarda en `pendiente` y se crea su autorización de cobro en Mercado Pago, que
+   devuelve un enlace. Sin `MP_ACCESS_TOKEN` o sin catálogo responde `503` **antes** de
+   guardar.
+3. El cliente escribe su tarjeta y autoriza en la página de Mercado Pago, y vuelve a
+   `/cuenta/suscripciones?suscripcion=SUS-…`. La página pide
+   `GET /account/subscriptions/:id`, que consulta a Mercado Pago mientras siga `pendiente`.
+4. Ya autorizada pasa a `activa` y sale la constancia de alta.
+
+**El correo de pago tiene que ser el de la cuenta de Mercado Pago con que se paga**, o el
+que escriba allá: si no coinciden, Mercado Pago rechaza el pago. Por eso se pide aparte y
+puede ser distinto del de la cuenta de la tienda.
+
+**Una sola autorización por suscripción.** Dos vivas serían dos cobros al mes. Se guarda
+solo si no había otra (`WHERE mp_preapproval_id IS NULL`), y la que pierde la carrera se
+cancela sin que nadie haya visto su enlace. Hace falta porque la documentación de
+Mercado Pago no dice que esta creación respete `X-Idempotency-Key`; se manda de todas
+formas.
+
+**Sin autorizar en 48 horas se cierra sola** (`sin_completar`), primero en Mercado Pago
+y después aquí: si el enlace siguiera vivo, alguien podría autorizar un cobro que aquí ya
+no existe. Se borra la copia de los datos personales, porque no hubo contrato ni cobro, y
+no se le escribe a nadie.
+
+### Cada mes
+
+Mercado Pago cobra solo. El Worker se entera por el aviso, por el regreso del cliente o
+por el cron, y las tres vías hacen lo mismo (`syncSubscription`,
+`src/services/subscriptionSync.ts`): piden la autorización (`GET /preapproval/{id}`) y
+**todos** sus cobros (`GET /authorized_payments/search`), y por cada cobro aprobado sin
+pedido consultan su pago (`GET /v1/payments/{id}`) y crean la entrega.
+
+**La entrega es un pedido normal**, que nace en `pago_confirmado` con lo que la
+suscripción tenga en ese momento. Sale en el panel, en el resumen, en el historial de la
+cuenta y en los reembolsos como cualquier otro, con dos columnas más: `subscription_id` y
+`subscription_delivery` (qué entrega es, sin contar las canceladas: la 1 lleva el
+regalo).
+
+- **Un cobro no puede crear dos pedidos.** La llave del pedido sale del número del cobro
+  y su `mp_order_id` es el número del **pago**, los dos únicos. Pedido, línea, pago, cobro
+  y correo van en un solo lote.
+- **No tiene orden de Mercado Pago.** Para que los reembolsos, la vigilancia y las
+  incidencias pasen por las mismas reglas, `syncDelivery` (`mpOrders.ts`) consulta el pago
+  y arma la orden que tendría: cerrada y por el total.
+- **La ficha del cliente se crea si no existe, pero nunca se actualiza.** Nadie escribió
+  ese pedido hoy: si lo hiciera, cada cobro apagaría la autorización de novedades y
+  devolvería un celular viejo.
+- **Un cobro rechazado no crea nada.** Mercado Pago lo reintenta por su cuenta
+  (`recycling`), y el que se apruebe crea el pedido.
+
+| Un cobro aprobado…                             | Qué pasa                                                                            |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------- |
+| por el monto de la suscripción                 | Crea su pedido, aunque esté pausada: el dinero entró                                |
+| con fecha posterior a la cancelación           | Crea su pedido **y** abre la alerta `cobro_suscripcion`: se entrega o se devuelve   |
+| por otro monto o en otra moneda                | No crea pedido; alerta `cobro_suscripcion` (`monto_no_coincide`)                    |
+| de una suscripción con los datos ya suprimidos | No crea pedido; alerta `cobro_suscripcion` (`suscripcion_suprimida`)                |
+| cuyo pago no se pudo leer                      | Se reintenta en 15 minutos; a los 30, alerta `cobro_sin_pedido`, que se cierra sola |
+
+### Cambios
+
+`PATCH /account/subscriptions/:id` (el cliente) y `PATCH /admin/subscriptions/:id` (el
+negocio) hacen lo mismo y dejan quién lo hizo.
+
+- **`pausar`, `reanudar`, `cancelar`.** Primero se anota quién lo pidió
+  (`requested_by`), después se cambia en Mercado Pago y al final aquí. **Si Mercado Pago
+  no responde, aquí no cambia nada** y se contesta `503`: decirle «cancelada» a alguien a
+  quien le van a seguir cobrando es lo peor que puede pasar. Como a veces sí lo hizo y se
+  perdió la respuesta, el cron pregunta en su siguiente ejecución, y el cambio queda a
+  nombre de quien lo pidió. Sin una solicitud de la última hora, el cambio es de la
+  `pasarela`.
+- **`actualizar`**: molienda, celular y dirección, siempre. El café, solo por otro con el
+  **mismo cobro mensual** (`409 monto_no_coincide` si no): lo que el cliente autorizó es un
+  monto fijo. Cambiar las bolsas o el precio es una suscripción nueva. No toca lo ya
+  cobrado: ese pedido ya existe.
+- Cancelar no se puede deshacer. Según su documentación, Mercado Pago cancela sola la que
+  pasa 90 días pausada.
+- **Cada cambio le deja una constancia por correo al cliente** (`evento_suscripcion`),
+  también si lo hizo el negocio o Mercado Pago. De una dirección o un celular nuevos, el
+  registro solo guarda que cambiaron, nunca el dato.
+- Toda escritura exige la versión que se leyó (`state_stamp`), igual que el dinero de un
+  pedido, y una respuesta más vieja que la última aplicada no cambia nada. Una cancelada
+  no revive.
+
+### Calendario de la suscripción
+
+Cada una lleva su próxima consulta (`next_check_at`, `planSubscriptionCheck` en
+`mpSchedule.ts`). Los avisos cubren casi todo; esto es para el que se pierda.
+
+| Suscripción      | Cuándo se consulta                                                                  |
+| ---------------- | ----------------------------------------------------------------------------------- |
+| Pendiente        | A los 30 minutos y cada 6 h, y a las 48 h exactas para cerrarla                     |
+| Activa           | Una vez al día (±20 %). Si hay cobro, una hora después de su fecha y luego cada 6 h |
+| Pausada          | Una vez al día                                                                      |
+| Cancelada        | A +1 y +7 días, por un cobro que ya iba en camino                                   |
+| Consulta fallida | A los 15, 30, 60 y 120 minutos                                                      |
+
+### En el panel y en el resumen
+
+- `GET /admin/subscriptions` (`q`, `estado`, `limit`, `offset`) y su detalle, con los
+  cobros y el historial. `agotado` dice si su café está sin stock: **el cobro sigue**, así
+  que hay que pausarla o reponer antes de despachar. Es `null` si no se pudo leer el
+  catálogo.
+- El resumen marca los pedidos de suscripción con su número de entrega, recuerda el
+  regalo en la primera y trae las suscripciones nuevas y las canceladas, haya o no pedidos.
+- **Suprimir a un cliente con una suscripción sin cancelar responde
+  `409 suscripcion_activa`**, con sus números. Se cancela primero; si no, Mercado Pago le
+  seguiría cobrando a alguien que aquí ya no existe. Al suprimir, la copia de los datos en
+  sus suscripciones canceladas también se borra.
+
+### Probar la suscripción en local
+
+Con la vendedora y la compradora de prueba, igual que las compras sueltas:
+
+1. Aplica la migración: `npx wrangler d1 migrations apply flormorado-orders --local`.
+2. El correo de Mercado Pago del formulario tiene que ser **el de la compradora de
+   prueba**, y se paga con una tarjeta de crédito de prueba a nombre de `APRO`.
+3. En local Mercado Pago no devuelve a la tienda: exige una dirección `https`, así que se
+   le manda la suya. Abre tú `http://localhost:4321/cuenta/suscripciones`.
+4. El café tiene que tener `suscripcion: true` en el catálogo que lee el backend. Antes de
+   publicarlo, `.dev.vars` lleva `CATALOG_URL=http://localhost:4321/catalogo.json`.
+
+Para que el cron la revise ya, adelanta su consulta y dispáralo:
+
+```bash
+npx wrangler d1 execute flormorado-orders --local --command "UPDATE subscriptions SET next_check_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 'SUS-…'"
+```
+
+```bash
+curl "http://localhost:8787/cdn-cgi/local/scheduled?cron=*/15+*+*+*+*"
+```
+
+### Pendiente de confirmar de la suscripción
+
+La documentación de Mercado Pago no lo dice, o lo dice a medias (leída el 2026-12-23):
+
+- [ ] **Cuándo cae el primer cobro** después de autorizar: de inmediato o a la hora.
+- [ ] **Si aparece un cobro mínimo de validación** («Recurring payment validation»), que se
+      reembolsa solo. Si llegara como un cobro mensual más, abriría la alerta
+      `monto_no_coincide`; habría que reconocerlo y dejarlo pasar.
+- [ ] Si `X-Idempotency-Key` evita una segunda autorización.
+- [ ] El monto mínimo en pesos.
+- [ ] Si el pago mensual trae nuestra referencia (`external_reference`). No hace falta: sin
+      ella se encuentra por el número del pago.
+- [ ] Si reanudar cobra de inmediato o espera a la fecha siguiente.
+- [ ] Qué se ve al autorizar con un correo distinto del que se escribió en la tienda.
+- [ ] Un reembolso de una entrega, hecho en el panel de Mercado Pago.
+- [ ] **La renovación del mes siguiente.** No se puede adelantar en pruebas: se comprueba
+      con el primer cobro real.
+
 ## Alertas
 
 Lo que no se arregla solo queda en la tabla `alerts`, para el panel
@@ -431,20 +606,23 @@ Lo que no se arregla solo queda en la tabla `alerts`, para el panel
 Las **críticas** salen además por correo al negocio, una vez por incidencia, y pasan
 primero en el outbox.
 
-| `kind`                     | Gravedad     | Clase     | Cuándo se abre                                                                                                                       | `ref`     |
-| -------------------------- | ------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------- |
-| `pago_sin_reflejar`        | Crítica      | Condición | Un pago aprobado lleva más de 30 min guardado sin pagar el pedido ni quedar por devolver                                             | Pago      |
-| `pago_sin_orden`           | Crítica      | Evento    | Llega un pago aprobado para un pedido que nunca mostró su enlace                                                                     | Pago      |
-| `cambio_en_pedido_cerrado` | Según cambio | Evento    | Aparece una incidencia (`mp_anomaly`) en un pedido pagado o cancelado. Es crítica si es `pago_aplicado_cambio` (posible contracargo) | Pedido    |
-| `incidencia_mp`            | Aviso        | Condición | Un pedido sin pagar tiene una incidencia: otro monto, centavos o respuestas que cambian                                              | Pedido    |
-| `pedido_sin_conciliar`     | Aviso        | Condición | Un pedido sin pagar lleva más de 8 h sin una consulta exitosa, o había perdido su próxima revisión                                   | Pedido    |
-| `reembolso_excedido`       | Aviso        | Condición | Se devolvió más de lo adeudado. También cuando se reembolsa en Mercado Pago sin registrar lo adeudado ni cancelar el pedido          | Pago      |
-| `reembolso_sin_confirmar`  | Aviso        | Condición | Una declaración de hace más de 24 h sigue sin reflejarse en Mercado Pago                                                             | Pago      |
-| `cron_detenido`            | Crítica      | Condición | La última ejecución del cron de pagos tiene más de 45 min                                                                            | —         |
-| `cron_acumulacion`         | Aviso        | Condición | Más de 12 vencidos en dos ejecuciones seguidas                                                                                       | —         |
-| `cron_atraso_creciente`    | Aviso        | Condición | El más antiguo de una categoría lleva más de 1 h de atraso, y el atraso creció en 3 ejecuciones seguidas                             | Categoría |
-| `cron_errores_mp`          | Aviso        | Condición | Tres ejecuciones seguidas con errores de Mercado Pago, entre las que sí lo consultaron                                               | —         |
-| `cron_sobre_umbral`        | Aviso        | Condición | Una ejecución pasó de 40 consultas a D1 o de 40 peticiones externas                                                                  | —         |
+| `kind`                      | Gravedad     | Clase     | Cuándo se abre                                                                                                                       | `ref`       |
+| --------------------------- | ------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------- |
+| `pago_sin_reflejar`         | Crítica      | Condición | Un pago aprobado lleva más de 30 min guardado sin pagar el pedido ni quedar por devolver                                             | Pago        |
+| `pago_sin_orden`            | Crítica      | Evento    | Llega un pago aprobado para un pedido que nunca mostró su enlace                                                                     | Pago        |
+| `cambio_en_pedido_cerrado`  | Según cambio | Evento    | Aparece una incidencia (`mp_anomaly`) en un pedido pagado o cancelado. Es crítica si es `pago_aplicado_cambio` (posible contracargo) | Pedido      |
+| `incidencia_mp`             | Aviso        | Condición | Un pedido sin pagar tiene una incidencia: otro monto, centavos o respuestas que cambian                                              | Pedido      |
+| `pedido_sin_conciliar`      | Aviso        | Condición | Un pedido sin pagar lleva más de 8 h sin una consulta exitosa, o había perdido su próxima revisión                                   | Pedido      |
+| `reembolso_excedido`        | Aviso        | Condición | Se devolvió más de lo adeudado. También cuando se reembolsa en Mercado Pago sin registrar lo adeudado ni cancelar el pedido          | Pago        |
+| `reembolso_sin_confirmar`   | Aviso        | Condición | Una declaración de hace más de 24 h sigue sin reflejarse en Mercado Pago                                                             | Pago        |
+| `cobro_suscripcion`         | Crítica      | Evento    | Un cobro mensual aprobado que una persona tiene que mirar: otro monto, posterior a la cancelación, o de alguien suprimido            | Cobro       |
+| `cobro_sin_pedido`          | Crítica      | Condición | Un cobro mensual aprobado lleva más de 30 min sin crear su pedido                                                                    | Cobro       |
+| `suscripcion_sin_conciliar` | Aviso        | Condición | Una suscripción sin cancelar lleva más de 60 h sin una consulta exitosa                                                              | Suscripción |
+| `cron_detenido`             | Crítica      | Condición | La última ejecución del cron de pagos tiene más de 45 min                                                                            | —           |
+| `cron_acumulacion`          | Aviso        | Condición | Más de 12 vencidos en dos ejecuciones seguidas                                                                                       | —           |
+| `cron_atraso_creciente`     | Aviso        | Condición | El más antiguo de una categoría lleva más de 1 h de atraso, y el atraso creció en 3 ejecuciones seguidas                             | Categoría   |
+| `cron_errores_mp`           | Aviso        | Condición | Tres ejecuciones seguidas con errores de Mercado Pago, entre las que sí lo consultaron                                               | —           |
+| `cron_sobre_umbral`         | Aviso        | Condición | Una ejecución pasó de 40 consultas a D1 o de 40 peticiones externas                                                                  | —           |
 
 Los umbrales son un punto de partida, no límites de Mercado Pago: están como
 constantes al principio de `paymentAlerts.ts` y se ajustan con lo que muestre
@@ -509,6 +687,9 @@ abiertas, sinVer}`. Por defecto, las abiertas, con las críticas primero. `abier
 - Eventos: **Order (Mercado Pago)** y **Pagos**. El de pagos (`payment`) hace falta
   porque un pago que no llega a la orden no la cambia, y sin él se confirmaría solo
   al volver el comprador o al pasar el cron.
+- Para la suscripción, además **Planes y suscripciones**: trae los tópicos
+  `subscription_preapproval` (su estado) y `subscription_authorized_payment` (cada cobro
+  mensual). Sin él todo funciona, pero más tarde: lo encuentra el cron.
 
 La orden **no** lleva `config.online.callback_url`: los avisos llegan por el webhook
 del panel, que sí van firmados. La documentación nombra el tópico `order` en una
@@ -541,6 +722,9 @@ de gastar** (`src/services/cronBudget.ts`):
 - **Costo estimado** de cada tipo de operación: el mayor entre un valor
   conservador y el máximo observado en los últimos 7 días (`cron_runs.costs`), y
   sube en la misma ejecución si una unidad costó más.
+- **Suscripciones:** hasta 5 por ejecución (`MAX_SUBSCRIPTIONS`), después de los pedidos y
+  con lugar reservado para al menos una, así que un día con muchos pedidos no las deja sin
+  turno. Cada una crea a lo más un pedido por ejecución; si debe más, sigue en la próxima.
 - **Topes:** 25 peticiones a Mercado Pago (`MAX_MP_REQUESTS`) y 16 pedidos
   (`MAX_RECONCILE_ITEMS`) por ejecución. Cada pedido gasta dos y aparta una más por si
   hay que cerrar su orden: son 12 pedidos, u 8 si hubiera que cerrarlas todas.
@@ -747,8 +931,11 @@ Lo primero, antes que todo lo demás:
 
 Después:
 
-- [ ] Que la firma del webhook valide con «Simular notificación», y con qué tópico
-      llega (`order` u `orders_v2`).
+- [x] **La firma del webhook valida, y el tópico es `order`** (2026-12-22 y 2026-12-23, en
+      producción). Con «Simular notificación», un id de orden en mayúsculas se rechazó y el
+      mismo en minúsculas pasó, así que hay que simular con uno en minúsculas. En la compra
+      real, con el id en mayúsculas, la firma validó. Un id con guiones se descarta antes
+      de mirar la firma, y responde 200 igual.
 - [x] Que `expiration_time` acepte una duración en horas y minutos: `PT23H59M`
       se acepta y vuelve igual (2026-12-18).
 - [ ] Que la orden venza a la hora esperada, y en qué estado queda (`canceled` o
@@ -767,8 +954,9 @@ Después:
       `point_of_interaction.references` un `ORDER_MP` con el id de la orden. **El
       backend ya no depende de eso** (ver «La orden y sus pagos»): `-001` y `-002`
       quedaron en `pago_confirmado`, con un correo cada uno, aunque su orden sigue en
-      `created`. Falta saber la causa y ver si en producción también pasa
-      (`pago_mp_fuera_de_la_orden`).
+      `created`. **En la primera compra real no pasó** (2026-12-23, `FM-20261223-001`): la
+      orden quedó en `processed`/`accredited`. Falta saber la causa, y si en producción
+      ocurre alguna vez (`pago_mp_fuera_de_la_orden`).
 - [x] **Tras un rechazo que sí llega a la orden, queda en `action_required` con el detalle
       `waiting_retry`** (2026-12-22, `FM-20261222-006`), no en `failed`, y con
       `retries: { allowed: true, max_attempts: 20 }`. La documentación lo llama «reintento
@@ -863,7 +1051,16 @@ Después:
       contracargo o un reclamo, y si llega un aviso del webhook. Hoy aparece
       como `pago_aplicado_cambio`, con una alerta crítica.
 - [ ] **Avisos de pagos.** Que Mercado Pago mande el tópico `payment` para un pago de
-      Checkout Pro con Orders, llegue o no a la orden, y que su firma valide.
+      Checkout Pro con Orders, llegue o no a la orden. La firma de ese tópico sí valida
+      (2026-12-22): el 2026-12-23 llegó uno de otra operación de la cuenta, que no trae el
+      número de un pedido, y se ignoró sin error.
+- [x] **Una compra real con tarjeta y su reembolso** (2026-12-23, `FM-20261223-001`, Visa
+      crédito, $52.000). El aviso de la orden la confirmó una sola vez, con un solo correo, y
+      el del reembolso la dejó devuelta por el total. Descontaron lo mismo que en el sandbox:
+      $2.990 de comisión, $780 de retención en la fuente y $215 de ICA, para un neto de
+      $48.014 (cifras redondeadas). **El reembolso total devolvió también la comisión y las retenciones.** Como el
+      pedido no se canceló antes, abrió `reembolso_excedido`, que se cerró sola al
+      registrar lo adeudado.
 - [x] **Qué fecha se mueve** (2026-12-21). El `last_updated_date` de la orden no cambia
       con un pago ni con un reembolso que no le llegan; el `date_last_updated` del pago
       sí. Por eso la fecha de la respuesta es la más nueva de las dos.
