@@ -19,18 +19,18 @@
   "author": "Iván Andrade - CO",
   "license": "ISC",
   "dependencies": {
-    "hono": "^4.13.21",
+    "hono": "^4.13.28",
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261124.1",
-    "eslint": "^10.15.0",
-    "eslint-config-prettier": "^10.1.8",
-    "globals": "^17.14.0",
-    "prettier": "^3.10.1",
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "globals": "^17.15.1",
+    "prettier": "^3.10.3",
     "typescript": "^5.9.3",
-    "typescript-eslint": "^8.74.0",
-    "vitest": "^5.1.1",
-    "wrangler": "^4.167.0"
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
   }
 }
